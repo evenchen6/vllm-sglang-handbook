@@ -1,13 +1,13 @@
-# T4 / H20 双轨：用 vLLM 0.34 学 Qwen 混合模型推理
+# T4 / H20 双轨：用 vLLM 0.35 学 Qwen 混合模型推理
 
-默认学习路径固定在 **vLLM 0.34.0**（GitHub Release 于上海时间 2026-11-17 07:22 正式发布，截至 2026-11-18 是最新版；本文日期都按上海时间），对照用 **SGLang 0.5.23**（同日核对仍是最新正式版，没有 1.0 的 tag、wheel 或镜像）。上一版手册钉的 0.32.0 只留作驱动回退（第 2 节）。两条轨道共用一份启动脚本、一个客户端和同一份记录模板：
+默认学习路径固定在 **vLLM 0.35.0**（GitHub Release 于上海时间 2026-12-08 19:07 正式发布，截至 2026-12-09 是最新版；本文日期都按上海时间），对照用 **SGLang 0.5.23**。SGLang 1.0.0 已于上海时间 2026-12-01（PyPI）/ 12-05（GitHub Release）正式发布，本手册的对照命令还没有按 1.0 重新核对，暂时保留 0.5.23（第 10 节）。早先钉过的 0.32.0 仍是唯一的驱动回退（第 2 节）。两条轨道共用一份启动脚本、一个客户端和同一份记录模板：
 
 - **T4 受限轨**：单张 T4（SM75，标称 16 GB），`Qwen3.5-9B` 的 W4A16 量化版、FP16 激活、短上下文。学的是放不放得下、哪些内核在 SM75 上能用、前缀缓存和显存的边界。T4 没有 FP8 张量核。
-- **H20 主线轨**：单张 H20（SM90，约 96 GiB；主机可能有 8 张卡，Pod 通常只暴露 1 张），`Qwen3.8-27B` 的 FP8 版，BF16 版作对照。学的是吞吐、前缀缓存、并发和 KV 容量，从 0.34 的默认行为出发。
+- **H20 主线轨**：单张 H20（SM90，约 96 GiB；主机可能有 8 张卡，Pod 通常只暴露 1 张），`Qwen3.8-27B` 的 FP8 版，BF16 版作对照。学的是吞吐、前缀缓存、并发和 KV 容量，从 0.35 的默认行为出发。
 
-两个模型在 vLLM 0.34 里是同一个类 `Qwen3_5ForConditionalGeneration`：都是「3 层 Gated DeltaNet（GDN）+ 1 层全注意力」的混合结构，块大小、状态模式和前缀命中的规则一样，只是层数和头数不同。T4 上弄懂的，到 H20 上直接用。
+两个模型在 vLLM 0.35 里是同一个类 `Qwen3_5ForConditionalGeneration`：都是「3 层 Gated DeltaNet（GDN）+ 1 层全注意力」的混合结构，块大小、状态模式和前缀命中的规则一样，只是层数和头数不同。T4 上弄懂的，到 H20 上直接用。
 
-命令和预期来自 0.34.0 / 0.5.23 的源码、Release 说明、官方镜像元数据，以及在无 GPU 机器上用 0.34.0 的参数解析与配置代码（把 CUDA 平台伪装成 SM75 / SM90）做的检查（核对日期 2026-11-18）。**本项目维护环境没有 T4 或 H20，这些组合都没有真实 GPU 启动、质量与性能验证**；文中没有实测的显存峰值、tok/s 或日志。写「预期」的地方，以你自己的 0.34 启动日志和 `/metrics` 为准。
+命令和预期来自 0.35.0 / 0.5.23 的源码、Release 说明、官方镜像元数据，以及在无 GPU 机器上用 0.35.0 的参数解析与配置代码（把 CUDA 平台伪装成 SM75 / SM90）做的检查（核对日期 2026-12-09）。**本项目维护环境没有 T4 或 H20，这些组合都没有真实 GPU 启动、质量与性能验证**；文中没有实测的显存峰值、tok/s 或日志。写「预期」的地方，以你自己的 0.35 启动日志和 `/metrics` 为准。
 
 ## 先选轨道
 
@@ -21,29 +21,29 @@
 
 更早钉的 vLLM 0.18.1 只留作历史参照（T4 那份 W4A16 模型卡的评估版本是 0.18.1）：`all` 状态模式、`Asynchronous scheduling is …` 日志、Python 3.10 这些结论在 0.32 就已经变了。
 
-### 从 0.32 换到 0.34，哪些照旧、哪些要改
+### 从 0.34 换到 0.35，哪些照旧、哪些要改
 
-照旧的是概念：混合模型的块大小要让一页同时放下 N 个 token 的 KV 和一层 GDN 状态；状态模式只有 `align` / `none`，由开不开前缀缓存决定；命中长度是 N 的整数倍，Marconi 式交汇点补存；异步调度默认开启；前向兼容的做法；两个引擎分开装。W4A16 在 T4 上仍按顺序试到 Marlin，注意力后端的选择也没变。
+照旧的：混合块大小的公式和数值（N 仍是 **576 / 832 / 1600**，在无 GPU 机器上用 0.35.0 的参数解析和对齐函数重新算过）；前缀命中仍是 N 的整数倍，Marconi 式交汇点补存仍是默认；extensible KV cache、启动时的 VMM 探测和探测失败退回 0.92 的行为；异步调度默认开启；只有 Model Runner V2；W4A16 在 T4 上仍按顺序试到 Marlin，普通注意力后端的选择没变；H20 的服务默认批大小仍是 8192；前向兼容的做法（只是兼容包换成 CUDA 13.2 的）。
 
-要改的是数字和几处默认行为（都按 0.34.0 源码推断，未实测）：
+要改的（都按 0.35.0 源码和 [Release 说明](https://github.com/vllm-project/vllm/releases/tag/v0.35.0)推断，未实测）：
 
-| 变化 | 0.32.0 | 0.34.0 | 对实验的影响 |
+| 变化 | 0.34.0 | 0.35.0 | 对实验的影响 |
 | --- | --- | --- | --- |
-| 默认 `block_size` | 16 | 64（[#63231](https://github.com/vllm-project/vllm/pull/63231)；后端有首选值时用后端的，显式 `--block-size` 优先） | 混合块对齐从 16 变 64：N 从 528 / 784 / 1568 变成 **576 / 832 / 1600**（第 6 节） |
-| KV 显存 | 按 `gpu_memory_utilization`（默认 0.92）预留 | extensible KV cache 默认开：先预留虚拟地址，warmup 和 CUDA Graph 之后按实测剩余提交物理页（[#56492](https://github.com/vllm-project/vllm/pull/56492)）；不传 `--gpu-memory-utilization` 时上限是 1.0，关掉 extensible 时仍是 0.92。启动时 vLLM 先实际试一遍 CUDA 虚拟内存（VMM）接口，不通就打 WARNING 自动关掉 extensible，退回按 profiling 估算（第 2 节） | H20 脚本不再传 0.90；T4 保留显式 0.85，extensible 开着时 0.34 预期打印一条「这个上限把多少 GiB 挡在 KV 之外」的 WARNING（第 1 节） |
-| H20 上 `align` 的存法 | prefill 停在块边界存状态 | FlashInfer 的 GDN prefill 在一次前向里顺带输出边界状态，不再为此拆一步（[#60050](https://github.com/vllm-project/vllm/pull/60050)，0.33 起）；T4 走 Triton/FLA，仍然拆 | 命中位置和 `cached_tokens` 不变，T4 和 H20 在同一版本里开始不一样（第 6 节） |
-| GPU model runner | V1 与 V2 并存 | 只剩 Model Runner V2（[#63373](https://github.com/vllm-project/vllm/pull/63373)）。删的是 runner 的旧实现，V1 引擎（调度器、KV 管理）还在 | 正文里「V1 调度器」的说法照旧；环境里残留 `VLLM_USE_V2_MODEL_RUNNER=0` 会直接启动失败（`Model Runner V1 has been removed`），设成 1 只打 WARNING |
-| CUDA 构建 | 默认 CUDA 13.0，另有 `-cu129` | 只发 CUDA 13.0（0.33 起，[#62575](https://github.com/vllm-project/vllm/pull/62575)） | 驱动 R535 上只能走前向兼容，或回退到 0.32.0 cu129（第 2 节） |
-| 依赖 | torch 2.13.0，transformers 5.16–5.19 | torch 2.14.0，transformers ≥ 5.16.1、< 5.23 | 第 9 节可直接用 0.34 镜像；和 SGLang 0.5.23 的 torch 2.14.1 仍然不同 |
+| CUDA 构建 | CUDA 13.0（`torch 2.14.0+cu130`），镜像 Python 3.12 | CUDA 13.2.1（`torch 2.14.0+cu132`，[#55387](https://github.com/vllm-project/vllm/pull/55387)），镜像 Python 3.14（[#68457](https://github.com/vllm-project/vllm/pull/68457)）；没有 cu130 或 CUDA 12 的变体 | 不用兼容包时，驱动要 R595+ 才是原生支持（R580/R590 靠小版本兼容，不能 JIT 新 PTX）；R535 仍加 `CUDA_COMPAT=1`，兼容库换成镜像里的 `cuda-compat-13-2`；venv 写 `--torch-backend=cu132`（第 2 节） |
+| `--mamba-cache-mode` | 已弃用、不起作用 | 删除（[#63830](https://github.com/vllm-project/vllm/pull/63830)），传了报 `unrecognized arguments`；启动日志也不再有 `Mamba cache mode is set to 'align' …` 那一行 | 状态是否为复用保存只由开不开前缀缓存决定，靠 `cached_tokens` 和 `/metrics` 确认（第 6 节）；脚本本来就不传 |
+| T4 上 `align` 的存法 | Triton/FLA 的 GDN prefill 停在块边界存状态，一条 prompt 拆两步前向 | Triton GDN prefill 也在一次前向里导出 64 对齐的内部检查点（[#65186](https://github.com/vllm-project/vllm/pull/65186)），和 H20 的 FlashInfer 一样不再拆步 | 命中位置和 `cached_tokens` 不变；两台机器在这点上重新一致（第 6 节） |
+| 启动日志 | 普通注意力后端、`…LinearKernel for mixed-precision linear` 各一行 INFO | 汇总成一张 `Backends selected for …` 表（[#67526](https://github.com/vllm-project/vllm/pull/67526)），原来那几行降为 DEBUG；GDN prefill 内核那一行仍是 INFO | 第 3 节抄日志的位置变了 |
+| 前缀命中粒度 | 只能是 N 的整数倍 | 新增可选 `--prefix-match-unit`：设成比 N 更细的值时，命中可以落在块中间（[#66938](https://github.com/vllm-project/vllm/pull/66938) 把块中间续算并成一次前向）；默认不设，退回块大小 | 本手册不设它，第 6 节的预期不变；想试就当成单独一组（第 7 节） |
+| 依赖 | torch 2.14.0，transformers ≥ 5.16.1、< 5.23 | torch 2.14.0，transformers ≥ 5.16.1、< 5.26（CI 用 5.25.1） | 第 9 节可直接用 0.35 镜像；和 SGLang 的 torch 2.14.1 仍然不同 |
 
-`--block-size 16` 不能把旧行为全部换回来：T4 上会回到 528；H20 关前缀缓存时回到 784，但开前缀缓存时 FlashInfer 的 GDN 检查点要求 64 的倍数，N 仍是 832。想完整复现 0.32 的数字，就回到 0.32.0（`VLLM_VERSION=0.32.0`，第 2 节）或[上一版手册](https://github.com/evenchen6/vllm-sglang-handbook/tree/afbaa89/docs/t4-qwen35-lab.md)，而不是在 0.34 上叠参数。
+**和 0.32 回退的差别**（0.34 引入、0.35 照旧，回退时这些都要换回来）：默认 `block_size` 从 16 变 64（[#63231](https://github.com/vllm-project/vllm/pull/63231)），N 从 528 / 784 / 1568 变成 576 / 832 / 1600；extensible KV cache 默认开（[#56492](https://github.com/vllm-project/vllm/pull/56492)），H20 脚本不再传 0.90，T4 保留显式 0.85；只剩 Model Runner V2（[#63373](https://github.com/vllm-project/vllm/pull/63373)），残留 `VLLM_USE_V2_MODEL_RUNNER=0` 会直接启动失败；只发 CUDA 13 构建（0.33 起，[#62575](https://github.com/vllm-project/vllm/pull/62575)）；依赖从 torch 2.13.0 换成 2.14.0。`--block-size 16` 不能把旧行为全部换回来：T4 上会回到 528；H20 关前缀缓存时回到 784，但开前缀缓存时 GDN 检查点要求 64 的倍数，N 仍是 832。想完整复现 0.32 的数字，就回到 0.32.0（`VLLM_VERSION=0.32.0`，第 2 节）或[按 0.32 写的那版手册](https://github.com/evenchen6/vllm-sglang-handbook/tree/afbaa89/docs/t4-qwen35-lab.md)，而不是在 0.35 上叠参数。按 0.34 写的那版见 [1a126a3](https://github.com/evenchen6/vllm-sglang-handbook/tree/1a126a3/docs/t4-qwen35-lab.md)。
 
 ## 1. 固定本次实验的条件
 
 | 项目 | T4 受限轨 | H20 主线轨 | 原因 |
 | --- | --- | --- | --- |
 | GPU | 单张 T4，SM75 | 单张 H20，SM90 | 按用户现有设备 |
-| 引擎 | vLLM 0.34.0，镜像 `vllm/vllm-openai:v0.34.0` | 同左 | 两台机器同一版本，记录才能放在一起看；回退到 0.32.0 时两台一起回退 |
+| 引擎 | vLLM 0.35.0，镜像 `vllm/vllm-openai:v0.35.0` | 同左 | 两台机器同一版本，记录才能放在一起看；回退到 0.32.0 时两台一起回退 |
 | 对照引擎 | 不跑（没有核对过的 SM75 配方） | SGLang 0.5.23，镜像 `lmsysorg/sglang:v0.5.23` | 第 10 节 |
 | 服务模型 | `RedHatAI/Qwen3.5-9B-quantized.w4a16` | `Qwen/Qwen3.8-27B-FP8`；对照 `Qwen/Qwen3.8-27B` | Qwen3.8 官方最小的就是 27B（另两档是约 180B 的 Flash-Next 和 2.4T MoE），它最小的 W4A16 版也有 19.5 GB，T4 放不下；9B 与 27B 是同一个 vLLM 类 |
 | 模型 revision | `a398088c4228b0ae0c8c78df88fd1e4bf445f068` | FP8 `017b9c7af6b5689d5dd426a76e0bc077eb5ca20a`，BF16 `1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0` | 固定本次检查到的权重与配置 |
@@ -51,10 +51,10 @@
 | 激活 / 未量化权重 | FP16（`--dtype half`） | BF16（`--dtype bfloat16`） | T4 没有 BF16 张量核 |
 | KV | `auto`，跟随 FP16 | `auto`，跟随 BF16；`KV_DTYPE=fp8` 是单独一组 | 先不引入 KV 量化变量 |
 | 上下文 | 4096 | 32768（模型原生 262144） | 先跑短请求，后按实测增加 |
-| `max-num-seqs` / batched tokens | 1 / 1024 | 64 / 8192 | 8192 是 0.34 给 70–160 GiB 卡的服务默认；64 够做 1–64 的并发曲线 |
-| 普通注意力 | `TRITON_ATTN` | 交给 vLLM 选（SM90 优先 `FLASH_ATTN`） | 0.34 在 SM75 上 FlashAttention 不可用（要 SM80）、FlashInfer 被暂时禁用，自动选择也会落到 Triton |
-| CUDA Graph / 前缀缓存 | 首次都关 | 都开（0.34 默认） | T4 先缩小排障范围；H20 先看主线默认，对照时再关 |
-| KV 显存上限 | `--gpu-memory-utilization 0.85` | 不传，交给 extensible KV cache | T4 先留余量排障；H20 看 0.34 的默认，`MEM_UTIL=0.90` 是对照组 |
+| `max-num-seqs` / batched tokens | 1 / 1024 | 64 / 8192 | 8192 是 0.35（与 0.34 相同）给 70–160 GiB 卡的服务默认；64 够做 1–64 的并发曲线 |
+| 普通注意力 | `TRITON_ATTN` | 交给 vLLM 选（SM90 优先 `FLASH_ATTN`） | 0.35 在 SM75 上 FlashAttention 不可用（要 SM80）、FlashInfer 被暂时禁用，自动选择也会落到 Triton |
+| CUDA Graph / 前缀缓存 | 首次都关 | 都开（0.35 默认） | T4 先缩小排障范围；H20 先看主线默认，对照时再关 |
+| KV 显存上限 | `--gpu-memory-utilization 0.85` | 不传，交给 extensible KV cache | T4 先留余量排障；H20 看 0.35 的默认，`MEM_UTIL=0.90` 是对照组 |
 | 思考模式 | 客户端请求关闭 | 同左 | 先看可见答案，再单独测 thinking |
 
 **T4：9B W4A16 的权重账。** W4A16 不意味着所有参数恰好 4bit。这份 checkpoint 的量化 `ignore` 包含 GDN 部分线性层、Embedding、LM Head 和视觉模块等，仅用 `9B × 0.5 字节` 会低估权重。按固定 revision 各分片 safetensors 头逐个求和（只读文件头，不是 GPU 实测）：
@@ -69,7 +69,7 @@
 | **语言模型合计** | **10.04 GB（9.35 GiB）** | |
 | 视觉塔 / MTP | 0.91 / 0.49 GB | `--language-model-only` 不加载视觉塔 |
 
-`--gpu-memory-utilization 0.85` 在约 15 GiB 可见容量上的预算是 12.75 GiB，扣掉 9.35 GiB 权重，留给 KV、GDN 状态、激活与工作区的只有约 3.4 GiB。这是起步上下文和并发都设得很保守的原因。0.34 的 KV 池是在 warmup 之后按实测剩余显存提交的，vLLM 自己的激活和 CUDA Graph 已经算进去，所以这个 0.85 主要是给排障留的余量：启动时会有一条 WARNING `gpu_memory_utilization=0.85 caps this instance at … GiB, keeping … GiB of free device memory out of the KV cache`，这在 T4 首次启动时是预期内的。跑通之后想把这部分也给 KV，用 `MEM_UTIL=auto`（不传这个参数），把两次的 `GPU KV cache size` 记下来比较。
+`--gpu-memory-utilization 0.85` 在约 15 GiB 可见容量上的预算是 12.75 GiB，扣掉 9.35 GiB 权重，留给 KV、GDN 状态、激活与工作区的只有约 3.4 GiB。这是起步上下文和并发都设得很保守的原因。0.34 起 KV 池是在 warmup 之后按实测剩余显存提交的，vLLM 自己的激活和 CUDA Graph 已经算进去，所以这个 0.85 主要是给排障留的余量：启动时会有一条 WARNING `gpu_memory_utilization=0.85 caps this instance at … GiB, keeping … GiB of free device memory out of the KV cache`，这在 T4 首次启动时是预期内的。跑通之后想把这部分也给 KV，用 `MEM_UTIL=auto`（不传这个参数），把两次的 `GPU KV cache size` 记下来比较。
 
 **H20：27B 的权重账。** 同样按固定 revision 的文件头求和：
 
@@ -82,9 +82,9 @@
 | **语言模型合计** | **29.47 GB（27.44 GiB）** | **53.79 GB（50.10 GiB）** |
 | 视觉塔 / MTP | 0.92 / 0.48 GB | 0.92 / 0.85 GB |
 
-按约 96 GiB 可见容量（以你的 `nvidia-smi` 为准），FP8 扣掉权重剩约 68 GiB，BF16 剩约 46 GiB，给 KV、GDN 状态、激活、CUDA Graph。0.34 的 H20 脚本不传 `--gpu-memory-utilization`：extensible KV cache 先预留地址，warmup 和 CUDA Graph 捕获之后，把实测剩下的显存提交给 KV 池，日志里有一行 `Memory after warmup: … GiB free, … GiB committed to the KV cache, …`；若看到的是 `Disabling the extensible KV cache: …`，就是退回了 0.92 预留（第 2 节）。上一版按 `MEM_UTIL=0.90` 预留约 86 GiB（FP8 剩约 59 GiB），现在作为对照组保留。同一张卡上还有别的进程时，仍要显式设 `MEM_UTIL`，vLLM 量不到它们。账要分两种：全注意力 KV 每 token 64 KiB（16 层 × 4 KiB，BF16），GDN 状态每条序列 146.8 MiB（48 层，递推部分按 config 存 FP32），一条序列在约 2350 token 以内时 GDN 状态比 KV 还大。9B 对应的数是 32 KiB / token、49.1 MiB / 序列、约 1570 token。池子实际多大，看启动日志的 `GPU KV cache size: … tokens, Maximum concurrency for … tokens per request: …x`。
+按约 96 GiB 可见容量（以你的 `nvidia-smi` 为准），FP8 扣掉权重剩约 68 GiB，BF16 剩约 46 GiB，给 KV、GDN 状态、激活、CUDA Graph。H20 脚本不传 `--gpu-memory-utilization`：extensible KV cache 先预留地址，warmup 和 CUDA Graph 捕获之后，把实测剩下的显存提交给 KV 池，日志里有一行 `Memory after warmup: … GiB free, … GiB committed to the KV cache, …`；若看到的是 `Disabling the extensible KV cache: …`，就是退回了 0.92 预留（第 2 节）。上一版按 `MEM_UTIL=0.90` 预留约 86 GiB（FP8 剩约 59 GiB），现在作为对照组保留。同一张卡上还有别的进程时，仍要显式设 `MEM_UTIL`，vLLM 量不到它们。账要分两种：全注意力 KV 每 token 64 KiB（16 层 × 4 KiB，BF16），GDN 状态每条序列 146.8 MiB（48 层，递推部分按 config 存 FP32），一条序列在约 2350 token 以内时 GDN 状态比 KV 还大。9B 对应的数是 32 KiB / token、49.1 MiB / 序列、约 1570 token。池子实际多大，看启动日志的 `GPU KV cache size: … tokens, Maximum concurrency for … tokens per request: …x`。
 
-**三个检查分别完成：** 权重能放下；量化内核支持这块 GPU；GDN 与普通注意力内核支持当前 dtype 和 GPU。T4 上 0.34 的 W4A16 按顺序试内核（顺序与 0.32 相同），SM90 起步的 Cutlass W4A8、Machete 会跳过，Marlin 从 SM75 起；启动日志 `Using …LinearKernel for mixed-precision linear` 写的是实际选中的那个，抄下来。普通注意力后端开关不会修复 GDN 的内核问题；FP16 下出现 NaN 或异常输出，也不能当成正常质量。H20 上 FP8 块量化 GEMM 是 SM90 的原生路径，主要风险在驱动和 CUDA 版本（第 2 节）。
+**三个检查分别完成：** 权重能放下；量化内核支持这块 GPU；GDN 与普通注意力内核支持当前 dtype 和 GPU。T4 上 0.35 的 W4A16 按顺序试内核（顺序与 0.32、0.34 相同），SM90 起步的 Cutlass W4A8、Machete 会跳过，Marlin 从 SM75 起；实际选中的那个写在启动日志 `Backends selected for …` 表的 `linear` 行里，抄下来。普通注意力后端开关不会修复 GDN 的内核问题；FP16 下出现 NaN 或异常输出，也不能当成正常质量。H20 上 FP8 块量化 GEMM 是 SM90 的原生路径，主要风险在驱动和 CUDA 版本（第 2 节）。
 
 **大 MoE 不在这两张卡上。** DeepSeek-V4.1-Flash 按 [HF 页面](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash)的 safetensors 统计约 765 GB，单张 96 GB 的 H20 放不下；它的生产引擎 [DeepInfer](https://github.com/deepseek-ai/DeepInfer/blob/8b16149741a4935e1dec8cea27853f273b374c5b/README.md) 只支持 NVIDIA SM100 和华为昇腾 950，回归测试 4 张卡起步。H20 主机有 192 核、2.2 TiB 内存，以后学 Engram 的 CPU offload 有条件，但前提是先有多卡（TP/EP），那是本指南之后的一步。这里只在讲原理时引用 DeepInfer 和配套的 deepseek-recipe。
 
@@ -99,21 +99,22 @@ docker --version   # 在 K8s Pod 里通常没有，见本节后半
 
 记录 GPU 名、驱动版本、总显存、其他进程占用。T4 的「16GB」是产品标称，`nvidia-smi` 可见容量常约 15360 MiB。输出顶部的 CUDA Version 是驱动支持的最高 CUDA 版本，不等于镜像里 PyTorch 的 CUDA 构建版本。
 
-**驱动决定用哪个 CUDA 构建。** 0.34.0 的镜像 `vllm/vllm-openai:v0.34.0` 和 PyPI wheel 只有 CUDA 13.0 构建，正常需要 R580 以上的驱动。从 0.33.0 起 vLLM 不再发布 CUDA 12.9 的 wheel 和 `-cu129` 镜像（[#62575](https://github.com/vllm-project/vllm/pull/62575)）；它依赖的 torch 2.14.0 也没有 cu129 版（只有 cu126 / cu130 / cu132）。注意 0.34.0 的[安装文档](https://github.com/vllm-project/vllm/blob/v0.34.0/docs/getting_started/installation/gpu.cuda.inc.md)开头几处仍写着「CUDA 12.9 构建」，和 Release 说明、PyPI、Docker Hub 都对不上，以后三者为准。CMake 仍接受 CUDA 12.x 做源码构建，但这不是官方发布或 CI 覆盖的组合，本手册不提供这条路：**cu129 只存在于 0.32.0，不能拿「自己从源码编」当成它在 0.34 上的替代品。**
+**驱动决定用哪个 CUDA 构建。** 0.35.0 的镜像 `vllm/vllm-openai:v0.35.0` 和 PyPI wheel 只有 **CUDA 13.2.1** 一种构建（0.34 是 13.0）。CUDA 13.2 原生需要 **R595** 以上的驱动；按 NVIDIA 的[小版本兼容](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html)规则，CUDA 13.x 的程序在 R580 起的驱动上也能跑，但「编译成 PTX 的设备代码不能在更旧的驱动上用」，而 0.35 的 `_C` 扩展里除了各架构的 SASS，还带 sm_80 / sm_89 / sm_90 的 PTX（2026-12-09 解析 wheel 的 fatbin 段确认）。vLLM 文档写的「CUDA 13 需要 R580」指的就是这条小版本兼容。没有任何 CUDA 12 的 0.35 构建：PyPI 和 GitHub Release 只有 cu132 wheel，`wheels.vllm.ai/0.35.0/` 只有 `cu132` 变体，Docker Hub 上 `v0.35.0-cu130` / `-cu129` / `-cu128` 都不存在（2026-12-09 查）；0.33.0 起就停发了 CUDA 12.9 构建（[#62575](https://github.com/vllm-project/vllm/pull/62575)），0.35 的[安装文档](https://github.com/vllm-project/vllm/blob/v0.35.0/docs/getting_started/installation/gpu.cuda.inc.md)也写明 0.32.0 是最后一个带 CUDA 12.9 二进制的版本。同一份文档的 pip 示例和「release binaries are compiled with CUDA 13.0」那句仍是 0.34 的写法，和 Release 说明、PyPI、Docker Hub 对不上，以后三者为准。CMake 仍接受 CUDA 12.x 做源码构建，但这不是官方发布或 CI 覆盖的组合，本手册不提供这条路：**cu129 只存在于 0.32.0，不能拿「自己从源码编」当成它在 0.35 上的替代品。**
 
-SM75 仍在 0.34 的构建范围里：镜像元数据的 `TORCH_CUDA_ARCH_LIST` 是 `7.5 8.0 8.6 8.9 9.0 10.0 12.0`，0.34.0 wheel 的 `_C` 扩展里有 sm_75 的机器码（Marlin 的 SM75 内核也在其中，2026-11-18 用 `cuobjdump` 查过）。但「架构列表里有 7.5」只说明这些 CUDA 扩展为 SM75 编译过，**不等于每条路径都能在 T4 上跑**：FlashAttention 要 SM80，FlashInfer 在 SM75 上被禁用，fused GDN decode 内核要 SM80，SM90 起步的量化内核会跳过；GDN 在 T4 上走 Triton/FLA，这些内核在 SM75 上运行时 JIT 编译，本项目没有在 T4 上验证过。安装文档写的「算力 7.5 及以上」和它开头过时的 cu129 写法一样，只能当辅助信息，不能当整套组合可用的证据。H20（SM90）同理，按源码和镜像元数据预期能走 FlashInfer GDN 与 FP8 块量化路径，同样没有实卡验证。
+SM75 仍在 0.35 的构建范围里：[Dockerfile](https://github.com/vllm-project/vllm/blob/v0.35.0/docker/Dockerfile) 的 `TORCH_CUDA_ARCH_LIST` 是 `7.5 8.0 8.6 8.9 9.0 10.0 11.0 12.0`，0.35.0 wheel 的 `_C` 扩展里有 sm_75 的 SASS（2026-12-09 解析 fatbin 段确认）。但「架构列表里有 7.5」只说明这些 CUDA 扩展为 SM75 编译过，**不等于每条路径都能在 T4 上跑**：FlashAttention 要 SM80，FlashInfer 在 SM75 上被禁用，fused GDN decode 内核要 SM80，SM90 起步的量化内核会跳过；GDN 在 T4 上走 Triton/FLA，这些内核在 SM75 上运行时 JIT 编译，本项目没有在 T4 上验证过。安装文档写的「算力 7.5 及以上」只能当辅助信息，不能当整套组合可用的证据。H20（SM90）同理，按源码和镜像元数据预期能走 FlashInfer GDN 与 FP8 块量化路径，同样没有实卡验证。
 
 | 驱动 | 做法 | 说明 |
 | --- | --- | --- |
-| R580 及以上 | 直接用默认镜像 | |
-| R535、R570（T4、H20 都是数据中心卡） | 加 `CUDA_COMPAT=1` | 前向兼容：镜像里自带 CUDA 13.0 的 compat 用户态驱动（`/usr/local/cuda-13.0/compat`，`libcuda.so.580.95.05`）。NVIDIA 的兼容矩阵把 `cuda-compat-13-0` 列为与 535+、570+ 分支兼容，没有给出分支内的最低小版本；文档的示例输出用的是 Tesla T4。PTX JIT 照常可用。按矩阵预期可行，**本项目没有在 535 驱动上验证过**。SGLang 0.5.23 只有 CUDA 13 镜像，两边对照也是这条路 |
-| 其他旧分支（如 R550，已不在兼容矩阵里），或兼容模式报 803/804 | 升级驱动到 R580+；不能升级时整体回退到 `VLLM_VERSION=0.32.0`（镜像 `v0.32.0-cu129`） | 回退是换了一个更旧的引擎，不只是换 CUDA：块大小回到 528 / 784 / 1568，没有 extensible KV cache（脚本给 H20 显式传旧手册的 0.90），第 6 节的数字要看[上一版手册](https://github.com/evenchen6/vllm-sglang-handbook/tree/afbaa89/docs/t4-qwen35-lab.md)。另外 CUDA 12.x 小版本兼容只覆盖预编译的 SASS，不能 JIT 更新的 PTX；部分内核（例如 Marlin 的权重重排）在 SM90 上只带 PTX，旧驱动会报 `the provided PTX was compiled with an unsupported toolchain` |
+| R595 及以上 | 直接用默认镜像 | CUDA 13.2 原生支持 |
+| R580、R590 | 直接用默认镜像；数据中心卡遇到 PTX 报错时加 `CUDA_COMPAT=1` | 靠 CUDA 13 小版本兼容运行，预编译的 SASS 没问题，只带 PTX 的内核不能 JIT（报 `the provided PTX was compiled with an unsupported toolchain`）。镜像的兼容库同样适用于这两个分支 |
+| R535、R570（T4、H20 都是数据中心卡） | 加 `CUDA_COMPAT=1` | 前向兼容：镜像里自带 CUDA 13.2 的 compat 用户态驱动（`/usr/local/cuda-13.2/compat`，`libcuda.so.595.58.03`，来自 `cuda-compat-13-2`）。NVIDIA 的[兼容矩阵](https://docs.nvidia.com/deploy/cuda-compatibility/forward-compatibility.html)把 `cuda-compat-13-2` 列为与 535+、570+、580+、590+ 分支兼容，没有给出分支内的最低小版本；镜像的 `NVIDIA_REQUIRE_CUDA` 也明确接受 tesla 等品牌的 535.x、570.x 驱动。compat 驱动自带 PTX JIT。按矩阵预期可行，**本项目没有在 535 驱动上验证过**。SGLang 只有 CUDA 13 镜像，两边对照也是这条路 |
+| 其他旧分支（如 R550，已不在兼容矩阵里），或兼容模式报 803/804 | 升级驱动到 R595+（至少 R580）；不能升级时整体回退到 `VLLM_VERSION=0.32.0`（镜像 `v0.32.0-cu129`） | 回退是换了一个更旧的引擎，不只是换 CUDA：块大小回到 528 / 784 / 1568，没有 extensible KV cache（脚本给 H20 显式传旧手册的 0.90），第 6 节的数字要看[按 0.32 写的那版手册](https://github.com/evenchen6/vllm-sglang-handbook/tree/afbaa89/docs/t4-qwen35-lab.md)。另外 CUDA 12.x 小版本兼容只覆盖预编译的 SASS，不能 JIT 更新的 PTX；部分内核（例如 Marlin 的权重重排）在 SM90 上只带 PTX，旧驱动会报 `the provided PTX was compiled with an unsupported toolchain` |
 
-T4（535.161.07）和 H20（535.247.01）都在 535 分支，按第二行走，和上一版手册钉 0.32.0 时的默认路径相同（0.32.0 的默认镜像同样是 CUDA 13）；变的只是第三行：0.34 没有 cu129，兼容模式不行时只剩升级驱动或回退版本。这是按兼容矩阵和源码得出的预期，不是「两台都能跑」的结论：先用下面的检查片段确认 compat 生效，再启动服务。两台机器尽量用同一个版本和 CUDA 构建，否则对照时要把它记成一个变量。
+T4（535.161.07）和 H20（535.247.01）都在 535 分支，`nvidia-smi` 顶部显示的 CUDA 12.2 是这个驱动原生支持的最高版本：不靠兼容包时它跑不了任何 CUDA 13 构建（小版本兼容只在同一个大版本内成立），所以按第三行走。这和 0.34 时一样，变的是兼容包从 `cuda-compat-13-0`（`libcuda.so.580.95.05`）换成了 `cuda-compat-13-2`（`libcuda.so.595.58.03`），矩阵对 535 分支的结论没变。兼容模式不行时仍然只剩升级驱动或回退到 0.32.0；0.34.0（CUDA 13.0）不作为回退，因为它在 R535 上靠的是同一套前向兼容，换它解决不了兼容模式本身的问题。这是按兼容矩阵和源码得出的预期，不是「两台都能跑」的结论：先用下面的检查片段确认 compat 生效，再启动服务。两台机器尽量用同一个版本和 CUDA 构建，否则对照时要把它记成一个变量。
 
-`CUDA_COMPAT=1` 做两件事：设 `VLLM_ENABLE_CUDA_COMPATIBILITY=1`（vLLM 文档的开关），并在**进程启动之前**把 `/usr/local/cuda/compat`（官方镜像自带，指向 `cuda-13.0/compat`）放到 `LD_LIBRARY_PATH` 最前（NVIDIA 前向兼容文档的做法）。只设前者不够：vLLM 是在 Python 进程里改 `os.environ` 的 `LD_LIBRARY_PATH`，而 glibc 的加载器只在 exec 时读这个变量，所以这次修改只对之后 exec 出来的子进程生效，对当前进程和 fork 出来的子进程都无效；0.34 的 EngineCore 和 worker 默认仍是 fork（`VLLM_WORKER_MULTIPROC_METHOD=fork`）。本项目在本机用 `ctypes` 加载测试库复现了这一点，但没有在 535 驱动的 GPU 上验证整条链路。前向兼容只适用于数据中心和专业卡，消费级卡加载 compat 库会报错 803。
+`CUDA_COMPAT=1` 做两件事：设 `VLLM_ENABLE_CUDA_COMPATIBILITY=1`（vLLM 文档的开关），并在**进程启动之前**把 `/usr/local/cuda/compat`（官方镜像自带，`/usr/local/cuda` 指向 `cuda-13.2`）放到 `LD_LIBRARY_PATH` 最前（NVIDIA 前向兼容文档的做法）。只设前者不够：vLLM 是在 Python 进程里改 `os.environ` 的 `LD_LIBRARY_PATH`，而 glibc 的加载器只在 exec 时读这个变量，所以这次修改只对之后 exec 出来的子进程生效，对当前进程和 fork 出来的子进程都无效；0.35 的 EngineCore 和 worker 默认仍是 fork（`VLLM_WORKER_MULTIPROC_METHOD=fork`）。本项目在本机用 `ctypes` 加载测试库复现了这一点，但没有在 535 驱动的 GPU 上验证整条链路。前向兼容只适用于数据中心和专业卡，消费级卡加载 compat 库会报错 803。
 
-用与服务相同的镜像验证 PyTorch，这里不加载模型。下面的检查片段同时打印实际加载的 `libcuda` 报告的 CUDA 版本：535 系统驱动是 12020，compat 生效后应是 13000。
+用与服务相同的镜像验证 PyTorch，这里不加载模型。下面的检查片段同时打印实际加载的 `libcuda` 报告的 CUDA 版本：535 系统驱动是 12020，compat 生效后应是 13020。
 
 ```bash
 CHECK='import ctypes, torch, vllm
@@ -123,41 +124,41 @@ cap = torch.cuda.get_device_capability(0); dtype = torch.float16 if cap < (8, 0)
 print("GPU", torch.cuda.get_device_name(0), "capability", cap)
 x = torch.ones((32, 32), device="cuda", dtype=dtype); print("matmul", dtype, (x @ x).shape)'
 
-# 驱动 R580+：
-docker run --rm --gpus device=0 --entrypoint python3 vllm/vllm-openai:v0.34.0 -c "$CHECK"
+# 驱动 R595+（R580/R590 一般也可以）：
+docker run --rm --gpus device=0 --entrypoint python3 vllm/vllm-openai:v0.35.0 -c "$CHECK"
 # 驱动 R535/R570（与 CUDA_COMPAT=1 相同的库路径）：
 docker run --rm --gpus device=0 --entrypoint python3 \
   -e LD_LIBRARY_PATH=/usr/local/cuda/compat:/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/cuda/lib64 \
-  vllm/vllm-openai:v0.34.0 -c "$CHECK"
+  vllm/vllm-openai:v0.35.0 -c "$CHECK"
 ```
 
-T4 应识别 capability `(7, 5)` 并完成 FP16 矩阵乘，H20 是 `(9, 0)` 和 BF16；两边都应打印 `torch 2.14.0+cu130`。这只证明基础 CUDA 路径可用，**不能证明量化与 GDN 内核可用**，也不能证明 0.34 的 extensible KV cache 用到的 CUDA 虚拟内存（VMM，`cuMemCreate` / `cuMemMap` 一类）接口在 compat 驱动下正常。NVIDIA 兼容文档的 API 表把这组接口在 `cuda-compat-13-x` 下标为可用，但带脚注：要先查询设备属性 `CU_DEVICE_ATTRIBUTE_VIRTUAL_ADDRESS_MANAGEMENT_SUPPORTED` 等是否支持。vLLM 0.34 启动时会实际走一遍预留、创建、映射、释放，不通就打 WARNING `Disabling the extensible KV cache: … The KV cache will be sized from profiling estimates instead of measured memory.` 然后继续启动：此时没有 `Memory after warmup` 那一行，不传 `--gpu-memory-utilization` 的 H20 按 0.92 预留，T4 仍按 0.85；第 6 节的 N 不受影响。这条 WARNING 出没出现，要写进记录（没有在 535 上验证过会不会出现）。这里失败先处理驱动、兼容库或容器运行时，不要改模型上下文去解决环境错误。镜像自带 CUDA/PyTorch 依赖，不要在里面随意升级单个包。
+T4 应识别 capability `(7, 5)` 并完成 FP16 矩阵乘，H20 是 `(9, 0)` 和 BF16；两边都应打印 `torch 2.14.0+cu132`。这只证明基础 CUDA 路径可用，**不能证明量化与 GDN 内核可用**，也不能证明 extensible KV cache 用到的 CUDA 虚拟内存（VMM，`cuMemCreate` / `cuMemMap` 一类）接口在 compat 驱动下正常。NVIDIA 兼容文档的 API 表把这组接口在 `cuda-compat-13-x` 下标为可用，但带脚注：要先查询设备属性 `CU_DEVICE_ATTRIBUTE_VIRTUAL_ADDRESS_MANAGEMENT_SUPPORTED` 等是否支持。vLLM 0.35 启动时会实际走一遍预留、创建、映射、释放，不通就打 WARNING `Disabling the extensible KV cache: … The KV cache will be sized from profiling estimates instead of measured memory.` 然后继续启动：此时没有 `Memory after warmup` 那一行，不传 `--gpu-memory-utilization` 的 H20 按 0.92 预留，T4 仍按 0.85；第 6 节的 N 不受影响。这条 WARNING 出没出现，要写进记录（没有在 535 上验证过会不会出现）。这里失败先处理驱动、兼容库或容器运行时，不要改模型上下文去解决环境错误。镜像自带 CUDA/PyTorch 依赖，不要在里面随意升级单个包；0.35 镜像里的 `python3` 是 3.14，往镜像里挂载的自编译扩展要按 3.14 重编。
 
 记录实际镜像 digest（标签可能被重新发布）：
 
 ```bash
-docker image inspect vllm/vllm-openai:v0.34.0 --format '{{json .RepoDigests}}'
+docker image inspect vllm/vllm-openai:v0.35.0 --format '{{json .RepoDigests}}'
 ```
 
-2026-11-18 在 Docker Hub 上查到的 manifest list digest：`v0.34.0` 是 `sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1`。回退用的 `v0.32.0-cu129` 是 `sha256:bc0445dac61accbf1c3b17fbb524a71eee0b1b32f55ba45952095e3be8991c3f`（2026-10-30 查到）。
+2026-12-09 在 Docker Hub 上查到的 manifest list digest：`v0.35.0` 是 `sha256:d1fdd7c61c747b95f00d537e5209733025e207e32b6af81ab3028ccf424cbef0`。回退用的 `v0.32.0-cu129` 是 `sha256:bc0445dac61accbf1c3b17fbb524a71eee0b1b32f55ba45952095e3be8991c3f`（2026-10-30 查到）。
 
-**已经在 GPU Pod 里、没有 Docker。** K8s Pod 里一般跑不了 Docker（嵌套容器要特权模式），不必硬装。启动脚本的 `RUNTIME=native` 把同一组引擎参数交给本机的 vLLM 进程（第 3 节）。vLLM 0.34.0 从哪来，按推荐顺序：
+**已经在 GPU Pod 里、没有 Docker。** K8s Pod 里一般跑不了 Docker（嵌套容器要特权模式），不必硬装。启动脚本的 `RUNTIME=native` 把同一组引擎参数交给本机的 vLLM 进程（第 3 节）。vLLM 0.35.0 从哪来，按推荐顺序：
 
-- **Pod 能换镜像（推荐，T4 和 H20 都适用）：** 把 Pod 镜像设成 `vllm/vllm-openai:v0.34.0`（回退时是 `v0.32.0-cu129`，脚本再加 `VLLM_VERSION=0.32.0`），`command` 改成 `sleep infinity` 再进去操作（镜像默认入口是 `vllm serve`）。镜像里的 `python3` 已装好 vLLM 0.34.0，依赖和 Docker 路径相同；`/usr/local/cuda/compat` 也在，`CUDA_COMPAT=1` 不用另装兼容包。这条路线按镜像元数据推断可行，没有在 TencentOS 的 K8s 上实测。digest 用 `kubectl get pod YOUR_POD -o jsonpath='{.status.containerStatuses[0].imageID}'` 查。上面的检查改成在 Pod 里执行 `python3 -c "$CHECK"`，驱动 R535/R570 时前面加 `LD_LIBRARY_PATH=/usr/local/cuda/compat:$LD_LIBRARY_PATH`。
-- **只能用现有系统：** 自建 venv。0.34.0 要 Python 3.11–3.14（系统自带的 3.9 不行，用 uv 下载托管的 3.12），x86_64 wheel 是 `manylinux_2_28`。但依赖 `llguidance` 1.7.x 给 CPython 的 x86_64 wheel 只有 `manylinux_2_31`，glibc 低于 2.31 的系统（el8 系，例如 TencentOS 3.2，是 2.28）会转去编译它的 Rust 源码包，没有 Rust 工具链就失败。这是 2026-11-18 用 uv 按 `manylinux_2_28` 平台解析 0.34.0 的结论，199 个依赖里只有它没有现成 wheel（0.32.0 时也一样）。el8 上请回到上一条。
+- **Pod 能换镜像（推荐，T4 和 H20 都适用）：** 把 Pod 镜像设成 `vllm/vllm-openai:v0.35.0`（回退时是 `v0.32.0-cu129`，脚本再加 `VLLM_VERSION=0.32.0`），`command` 改成 `sleep infinity` 再进去操作（镜像默认入口是 `vllm serve`）。镜像里的 `python3`（3.14）已装好 vLLM 0.35.0，依赖和 Docker 路径相同；`/usr/local/cuda/compat` 也在，`CUDA_COMPAT=1` 不用另装兼容包。这条路线按镜像元数据推断可行，没有在 TencentOS 的 K8s 上实测。digest 用 `kubectl get pod YOUR_POD -o jsonpath='{.status.containerStatuses[0].imageID}'` 查。上面的检查改成在 Pod 里执行 `python3 -c "$CHECK"`，驱动 R535/R570 时前面加 `LD_LIBRARY_PATH=/usr/local/cuda/compat:$LD_LIBRARY_PATH`。
+- **只能用现有系统：** 自建 venv。0.35.0 要 Python 3.11–3.14（系统自带的 3.9 不行，用 uv 下载托管的 3.12），x86_64 wheel 是 `manylinux_2_28`。但依赖 `llguidance` 1.7.x（0.35 解析到 1.7.6）给 CPython 的 x86_64 wheel 只有 `manylinux_2_31`，glibc 低于 2.31 的系统（el8 系，例如 TencentOS 3.2，是 2.28）会转去编译它的 Rust 源码包，没有 Rust 工具链就失败。这是 2026-12-09 用 uv 按 `manylinux_2_28` 平台解析 0.35.0 的结论，200 个依赖里只有它没有现成 wheel（0.32.0、0.34.0 时也一样）。el8 上请回到上一条。
 
 glibc ≥ 2.31 的机器上，venv 和权重缓存放在空间够的数据盘上，例如 `/data/vllm-lab`：
 
 ```bash
 uv venv /data/vllm-lab/.venv --python 3.12 --seed --managed-python
 source /data/vllm-lab/.venv/bin/activate
-uv pip install 'vllm==0.34.0' --torch-backend=cu130   # 写死 cu130：auto 在 R535 上可能挑 CUDA 12 的 torch
+uv pip install 'vllm==0.35.0' --torch-backend=cu132   # 写死 cu132：auto 在 R535 上可能挑 CUDA 12 的 torch
 # 回退到 0.32.0 的 CUDA 12.9 构建（与 v0.32.0-cu129 镜像一致；另建 venv，脚本加 VLLM_VERSION=0.32.0）：
 # uv pip install 'https://github.com/vllm-project/vllm/releases/download/v0.32.0/vllm-0.32.0+cu129-cp38-abi3-manylinux_2_28_x86_64.whl' --torch-backend=cu129
 vllm download-kernels   # FlashInfer 预编译内核；不装会在 Hopper 上启动时现编几分钟
 ```
 
-两条安装命令都用 uv 按 `manylinux_2_31` 平台解析过，分别得到 `torch==2.14.0+cu130` 和 `torch==2.13.0+cu129`。`--torch-backend=auto` 按本机驱动挑 torch 的 CUDA 版本，R535 上可能挑到 cu126，和只有 CUDA 13 构建的 vLLM 0.34 对不上，所以这里写死。venv 里要用前向兼容，得另装 `cuda-compat-13-0`（来自 NVIDIA 的 CUDA 软件源），再设 `CUDA_COMPAT_DIR=/usr/local/cuda-13.0/compat`。然后在这个环境里做同一项检查；依赖清单代替镜像 digest 进记录：
+两条安装命令都用 uv 按 `manylinux_2_31` 平台解析过，分别得到 `torch==2.14.0+cu132` 和 `torch==2.13.0+cu129`。`--torch-backend=auto` 按本机驱动挑 torch 的 CUDA 版本，R535 上可能挑到 cu126，和只有 CUDA 13 构建的 vLLM 0.35 对不上，所以这里写死。venv 里要用前向兼容，得另装 `cuda-compat-13-2`（来自 NVIDIA 的 CUDA 软件源；RHEL8 源里有，含与镜像相同的 595.58.03），再设 `CUDA_COMPAT_DIR=/usr/local/cuda-13.2/compat`。然后在这个环境里做同一项检查；依赖清单代替镜像 digest 进记录：
 
 ```bash
 python3 -c "$CHECK"
@@ -178,14 +179,14 @@ CUDA_COMPAT=1 DRY_RUN=1 bash scripts/serve-vllm-h20.sh
 CUDA_COMPAT=1 bash scripts/serve-vllm-h20.sh
 ```
 
-已在 GPU Pod 里、没有 Docker，按第 2 节备好 vLLM 0.34.0 之后，在前面加 `RUNTIME=native`；venv 没激活时再加 `PYTHON=/data/vllm-lab/.venv/bin/python`：
+已在 GPU Pod 里、没有 Docker，按第 2 节备好 vLLM 0.35.0 之后，在前面加 `RUNTIME=native`；venv 没激活时再加 `PYTHON=/data/vllm-lab/.venv/bin/python`：
 
 ```bash
 RUNTIME=native bash scripts/serve-vllm-t4.sh
 CUDA_COMPAT=1 RUNTIME=native bash scripts/serve-vllm-h20.sh
 ```
 
-两种方式共用同一份引擎参数，只换拉起进程的那一层。镜像入口 `vllm serve` 换成 `python3 -m vllm.entrypoints.cli.main serve`，它就是 `vllm` 命令本身，只是固定用通过了版本检查的那个解释器。服务直接监听 `127.0.0.1:$PORT`。`GPU_DEVICE` 写进 `CUDA_VISIBLE_DEVICES`，`HF_CACHE_DIR` 写进 `HF_HOME`（目录结构与容器里的 `/root/.cache/huggingface` 相同）；这两个脚本变量没设时沿用环境里已有的值，都没有才用 0 和仓库的 `.cache/huggingface`。环境里的 vllm 不是 0.34.0 时，脚本直接退出并打印安装提示；回退时设 `VLLM_VERSION=0.32.0`，脚本就改查 0.32.0，Docker 方式默认改用 `v0.32.0-cu129` 镜像。不要改用 `python -m vllm.entrypoints.openai.api_server`：0.34 里它仍标为弃用，而且仍然不读位置参数里的模型，会静默起默认的 `Qwen/Qwen3-0.6B`。
+两种方式共用同一份引擎参数，只换拉起进程的那一层。镜像入口 `vllm serve` 换成 `python3 -m vllm.entrypoints.cli.main serve`，它就是 `vllm` 命令本身，只是固定用通过了版本检查的那个解释器。服务直接监听 `127.0.0.1:$PORT`。`GPU_DEVICE` 写进 `CUDA_VISIBLE_DEVICES`，`HF_CACHE_DIR` 写进 `HF_HOME`（目录结构与容器里的 `/root/.cache/huggingface` 相同）；这两个脚本变量没设时沿用环境里已有的值，都没有才用 0 和仓库的 `.cache/huggingface`。环境里的 vllm 不是 0.35.0 时，脚本直接退出并打印安装提示；回退时设 `VLLM_VERSION=0.32.0`，脚本就改查 0.32.0，Docker 方式默认改用 `v0.32.0-cu129` 镜像。不要改用 `python -m vllm.entrypoints.openai.api_server`：0.35 里它已弃用、计划在 v0.37.0 删除，而且仍然不读位置参数里的模型，会静默起默认的 `Qwen/Qwen3-0.6B`。
 
 后面各节的启动命令，原生方式都在前面加 `RUNTIME=native`（或先 `export RUNTIME=native`），H20 再加 `CUDA_COMPAT=1`，其余变量含义不变。
 
@@ -205,19 +206,19 @@ python3 examples/stream-bench.py --model qwen3.8-27b-fp8 --requests 1 --warmup 0
 
 `/v1/models` 返回后再发请求；下载、编译与首次初始化不能混入稳态测试。记下从服务启动（容器或本机进程）到 `/v1/models` 成功的墙钟时间：这是读权重和初始化，请求的 TTFT 从这之后才开始算。服务别名不是权重仓库 ID：T4 默认 `qwen3.5-9b`，H20 默认 `qwen3.8-27b-fp8`，BF16 版 `qwen3.8-27b`。客户端只用 Python 标准库，Pod 里系统自带的 Python 3.9 就够。端口默认绑在本机回环地址；从个人电脑访问远端机器时建 SSH 隧道 `ssh -L 8000:127.0.0.1:8000 YOUR_HOST`，K8s 里用 `kubectl port-forward pod/YOUR_POD 8000:8000`，并记录是否经过隧道。
 
-**启动日志里抄这几行**（引号里是 0.34 源码的日志原文，`N`、`…` 处是你的值）：
+**启动日志里抄这几行**（引号里是 0.35 源码的日志原文，`N`、`…` 处是你的值）：
 
-- `Using … attention backend out of potential backends: …`：实际选中的普通注意力后端。T4 预期 `TRITON_ATTN`，H20 预期 `FLASH_ATTN`。
+- `Backends selected for Qwen3_5ForConditionalGeneration (…):` 后面那张表（0.35 新增，列是 `layer | count | backend | modules`）：`attention` 行里普通注意力层 T4 预期 `TRITON_ATTN`、H20 预期 `FLASH_ATTN`，GDN 层是 `GDN_ATTN`；`linear` 行是实际选中的线性层内核，T4 的 W4A16 预期是 Marlin 那一个。0.34 里单独打印的 `Using … attention backend …` 和 `Using …LinearKernel for mixed-precision linear` 在 0.35 降成了 DEBUG，默认看不到。
 - `Setting attention block size to N tokens to ensure that attention page size is >= mamba page size.`：混合模型的块大小，第 6 节要用。
-- `Using … GDN prefill kernel (requested=…, head_k_dim=…)`：GDN 的 prefill 内核。按 0.34 的选择逻辑，T4 预期 `Triton/FLA`，H20 预期 `FlashInfer`；H20 还会有一条 WARNING 说 FlashInfer 的 GDN prefill 要 JIT 编译、首次启动会慢，这段时间算进就绪时间。第 6 节的 `align` 存法取决于这一行。
+- `Using … GDN prefill kernel (requested=…, head_k_dim=…)`：GDN 的 prefill 内核，0.35 仍是 INFO。按 0.35 的选择逻辑，T4 预期 `Triton/FLA`，H20 预期 `FlashInfer`；H20 还会有一条 WARNING 说 FlashInfer 的 GDN prefill 要 JIT 编译、首次启动会慢，这段时间算进就绪时间。0.35 里这两种内核都在一次前向里导出检查点（第 6 节）。
 - `GPU KV cache size: … tokens, Maximum concurrency for … tokens per request: …x`：KV 池能装多少、按 `MAX_LEN` 算能并发几条。
 - `Memory after warmup: … GiB free, … GiB committed to the KV cache, …`：extensible KV cache 在 warmup 之后实际提交了多少。T4 还预期有上面说的 `gpu_memory_utilization=0.85 caps this instance …` WARNING。如果出现的是 `Disabling the extensible KV cache: …`，这两行都不会有，原文抄下（第 2 节）。
-- `Model loading took … GiB memory and … seconds`；T4 还有 `Using …LinearKernel for mixed-precision linear`。
+- `Model loading took … GiB memory and … seconds`。
 - `non-default args: {…}`：脚本显式传了哪些参数。
 
-0.18.1 的 `Asynchronous scheduling is enabled.` 这一行从 0.32 起就没有了。按 0.34 的[配置源码](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/config/vllm.py)，不传 `--async-scheduling` 时自动开启，只有池化模型、不支持的执行器（以及 ROCm 上的一种 DeepEP 组合）才关，推测解码不再是关闭条件；单卡、不开推测解码的这两套配置预期是开启。想在日志里留下证据，就显式传 `ASYNC_SCHED=1` 或 `0`，`non-default args` 里会出现 `async_scheduling`。为什么值得看，见第 5 节。
+0.18.1 的 `Asynchronous scheduling is enabled.` 这一行从 0.32 起就没有了。按 0.35 的[配置源码](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/config/vllm.py)，不传 `--async-scheduling` 时自动开启，只有池化模型、不支持的执行器（以及 ROCm 上的一种 DeepEP 组合）才关，推测解码不再是关闭条件；单卡、不开推测解码的这两套配置预期是开启。想在日志里留下证据，就显式传 `ASYNC_SCHED=1` 或 `0`，`non-default args` 里会出现 `async_scheduling`。为什么值得看，见第 5 节。
 
-检查答案是否完整、是否重复或乱码、`finish_reason` 是否为 `length`。256 输出 token 是冒烟长度，可提高 `--max-tokens`。0.32 起（0.34 照旧）`max_tokens` 只是输出上限，不再从上下文里预留：输入加 `max_tokens` 超过 `MAX_LEN` 不会被拒，输出写满上下文就以 `length` 结束；只有输入本身超过 `MAX_LEN` 才报错。
+检查答案是否完整、是否重复或乱码、`finish_reason` 是否为 `length`。256 输出 token 是冒烟长度，可提高 `--max-tokens`。0.32 起（0.35 照旧）`max_tokens` 只是输出上限，不再从上下文里预留：输入加 `max_tokens` 超过 `MAX_LEN` 不会被拒，输出写满上下文就以 `length` 结束；只有输入本身超过 `MAX_LEN` 才报错。
 
 ## 4. 认识脚本的测量口径
 
@@ -306,9 +307,9 @@ python3 -c 'import json,sys; print([r.get("cached_tokens") for r in json.load(op
 
 脚本把资料放在固定 system 消息里，只在 user 后缀改变编号。`--prefix-lines` 调整资料行数，不是精确 token 数。用两个模型的 tokenizer 和 chat template（关闭思考）实算过：默认 32 行时整个输入 988 token，两条请求的公共前缀 966 token；64 行是 1916 / 1894。不能把随机编号放在 system 最前面，再期待后面相同片段仍命中。
 
-**先查块大小 N。** vLLM 的 KV 池只有一种页大小，混合模型的一页要同时放下 N 个 token 的全注意力 KV 和一层 GDN 的状态（递推部分 FP32，不随 token 变小），所以块会被调大。0.34 的[对齐代码](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/platforms/interface.py)：N = 对齐 × ⌈每层状态字节 ÷ (对齐 × 每 token 每层 KV 字节)⌉。对齐取「注意力内核支持的最小块」和「当前 `block_size`」中较大的那个；0.34 的默认 `block_size` 是 64（`TRITON_ATTN` 和 SM90 上的 `FLASH_ATTN` 最小块都是 16），所以对齐是 64。H20 开前缀缓存时，FlashInfer 的 GDN 检查点还要求块是 64 的倍数，结果一样。用 0.34 自己的 spec 类和对齐函数算出来（0.32 的值放在后面对照）：
+**先查块大小 N。** vLLM 的 KV 池只有一种页大小，混合模型的一页要同时放下 N 个 token 的全注意力 KV 和一层 GDN 的状态（递推部分 FP32，不随 token 变小），所以块会被调大。0.35 的[对齐代码](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/platforms/interface.py)（和 0.34 相同）：N = 对齐 × ⌈每层状态字节 ÷ (对齐 × 每 token 每层 KV 字节)⌉。对齐取「注意力内核支持的最小块」和「当前 `block_size`」中较大的那个；0.34 起默认 `block_size` 是 64（`TRITON_ATTN` 和 SM90 上的 `FLASH_ATTN` 最小块都是 16），所以对齐是 64。开前缀缓存时，GDN 的内部检查点还要求块是 64 的倍数（0.35 里 T4 的 Triton/FLA 和 H20 的 FlashInfer 都是），结果一样。用 0.35 自己的 spec 类和对齐函数算出来（和 0.34 相同；0.32 的值放在后面对照）：
 
-| 配置 | 每层 GDN 状态 | 每 token 每层 KV | 预期 N（0.34） | 0.32 |
+| 配置 | 每层 GDN 状态 | 每 token 每层 KV | 预期 N（0.34 / 0.35） | 0.32 |
 | --- | --- | --- | --- | --- |
 | T4，9B，FP16 KV | 2.05 MiB | 4 KiB | 576 | 528 |
 | H20，27B，BF16 KV | 3.06 MiB | 4 KiB | 832 | 784 |
@@ -316,35 +317,32 @@ python3 -c 'import json,sys; print([r.get("cached_tokens") for r in json.load(op
 
 同一个公式，只是对齐从 16 变成 64，N 向上取到 64 的倍数。FP8 KV 让每 token 的 KV 减半，GDN 状态不变，N 就接近翻倍，命中粒度也跟着变粗。这一步对所有混合模型都做，这两套配置下和开不开前缀缓存无关，两组日志里的 N 应当相同。以日志的 `Setting attention block size to N tokens to ensure that attention page size is >= mamba page size.` 为准。
 
-**状态模式：仍然只有 `align` 和 `none`。** PREFIX_CACHE=1 时，启动日志有一行 INFO：`Mamba cache mode is set to 'align' for Qwen3_5ForConditionalGeneration by default when prefix caching is enabled`。这句原文是在无 GPU 机器上跑 0.34.0 的配置代码得到的，9B W4A16、27B FP8、27B BF16 三份 checkpoint 都一样。PREFIX_CACHE=0 时模式保持 `none`，不打印这一行，GDN 状态不为复用保存。0.34 里 `--mamba-cache-mode` 已标为弃用、传了也不起作用（模式只由前缀缓存决定）；`all` 从 0.32 起就删了，传 `--mamba-cache-mode all` 仍会在参数解析时报 `invalid choice: 'all' (choose from 'align', 'none')`。脚本不传这个参数。
+**状态模式：不再有参数，也不再有日志行。** 0.35 删掉了 `--mamba-cache-mode`（[#63830](https://github.com/vllm-project/vllm/pull/63830)）：开前缀缓存时 GDN 状态按块边界保存以便复用（就是以前叫 `align` 的做法），关掉时不为复用保存，没有第三种。0.34 启动时那行 `Mamba cache mode is set to 'align' …` 跟着没了，所以别在日志里找它；状态有没有被复用，看下面的 `cached_tokens` 和 `/metrics`。旧笔记或 Pod 定义里残留的 `--mamba-cache-mode align`（或 `all`）在 0.35 的参数解析阶段直接报 `unrecognized arguments`（用 0.35.0 的解析器确认过）。脚本不传这个参数。
 
-**`align` 把 GDN 状态存在哪。** 按 0.34 的[调度器](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/v1/core/sched/scheduler.py)和 [cache 配置](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/config/cache.py)：每条 prompt 在最后一个整块边界 ⌊(L−1)/N⌋·N 处留一份状态（至少留 1 个 token 重算）。怎么拿到这份状态，两张卡在 0.34 里不一样：
+**GDN 状态存在哪。** 按 0.35 的[调度器](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/core/sched/scheduler.py)和 [cache 配置](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/config/cache.py)：每条 prompt 在最后一个整块边界 ⌊(L−1)/N⌋·N 处留一份状态（至少留 1 个 token 重算）。0.35 里两张卡拿到这份状态的方式相同：GDN prefill 内核在一次前向里顺带导出 64 对齐的内部检查点，调度器不再为它把 prefill 拆成两步。H20 的 FlashInfer 从 0.33 起就这样（[#60050](https://github.com/vllm-project/vllm/pull/60050)）；T4 的 Triton/FLA 是 0.35 才加上的（[#65186](https://github.com/vllm-project/vllm/pull/65186)），0.34 和 0.32 在 T4 上还是停在块边界拆两步。
 
-- **T4（Triton/FLA 的 GDN prefill）**：和 0.32 相同。状态只在调度步结束时写，所以 prefill 的分块要停在那条边界上，一条 prompt 的 prefill 被拆成两步前向。
-- **H20（FlashInfer 的 GDN prefill）**：0.33 起 FlashInfer 内核在一次前向里顺带输出边界上的状态（[#60050](https://github.com/vllm-project/vllm/pull/60050)），调度器不再为它拆步。加 `--gdn-prefill-backend triton` 就退回 T4 那种拆法，可以拿来做单变量对照（第 7 节）。
-
-两种存法的命中位置相同。如果后来的请求在全注意力 KV 上命中得比 GDN 状态更长，调度器还会在这个「共享前缀交汇点」停一步补存状态（Marconi 式），下一条请求就能整段命中。默认只保留这些点上的检查点（`prefix_cache_retention_interval=0`）。命中要全部状态在同一条边界上都拿得回来，所以命中长度是 N 的整数倍。
+两种存法的命中位置相同。如果后来的请求在全注意力 KV 上命中得比 GDN 状态更长，调度器还会在这个「共享前缀交汇点」停一步补存状态（Marconi 式，0.35 照旧），下一条请求就能整段命中。默认只保留这些点上的检查点（`prefix_cache_retention_interval=0`）。命中要全部状态在同一条边界上都拿得回来，所以默认命中长度是 N 的整数倍。0.35 新增的 `--prefix-match-unit` 可以把命中粒度设得比 N 细（必须整除每组的块大小），配合块中间续算（[#66938](https://github.com/vllm-project/vllm/pull/66938)）让命中落在块中间；默认不设，退回块大小，脚本也不设。
 
 **据此对默认 32 行的预期**（源码推断，不是实测）：预热那条不命中，它在最后整块边界留下状态，T4 上是 576、H20 上是 832，都落在 966 的公共前缀里。预热不进 `results`，所以结果里 12 条的 `cached_tokens` 都应当是 576（H20 是 832）。`KV_DTYPE=fp8` 时 N = 1600 比整个输入还长，32 行一个块都凑不满，改用 `--prefix-lines 64`，预期命中 1600。若你改了提示词，让最后整块边界落到各请求不同的后缀里，就要等交汇点补存之后才命中，结果里第一条会是 0。PREFIX_CACHE=0 那组应全为 0。
 
-两组都做完后，对着 [0.34 的 APC 说明](https://docs.vllm.ai/en/v0.34.0/features/automatic_prefix_caching/)填实验记录：
+两组都做完后，对着 [0.35 的 APC 说明](https://docs.vllm.ai/en/v0.35.0/features/automatic_prefix_caching/)填实验记录：
 
-- 日志里的块大小 N、Mamba 模式那一行原文（或「没有这一行」）、GDN prefill 内核那一行。
-- 每条请求的 `cached_tokens` 序列和 `cache_hit_requests`。和上面的预期对不上时，把序列原样记下：说明 0.34 的实际行为和这里的源码阅读不一致，以日志和计数为准。
+- 日志里的块大小 N、GDN prefill 内核那一行、`Backends selected for …` 表。
+- 每条请求的 `cached_tokens` 序列和 `cache_hit_requests`。和上面的预期对不上时，把序列原样记下：说明 0.35 的实际行为和这里的源码阅读不一致，以日志和计数为准。
 - `/metrics` 里的 `vllm:prefix_cache_queries_total` 与 `vllm:prefix_cache_hits_total`（单位都是 token），命中率用这两个数算；服务日志也会周期性打印 `Prefix cache hit rate: …%`。
 - 激活 dtype、KV dtype、普通注意力后端。低精度 KV 压的是每 token 字节，不改变权重。
 
 APC/Radix 主要节省重复的 **prefill**；不会消除 decode 对历史上下文的读取。高并发同时发来的第一波请求可能都赶不上复用，先顺序验证命中，再增加并发。
 
-「命中长度 = 所有种类的状态都能在同一条边界拿回来的最长整块前缀」在别的混合结构里也成立。DeepSeek-V4.1-Flash 的全局 KV 按 128 token 一块存；滑动窗口（SWA）的状态不在最后那块里，就退一块，把最后 128 个 token 重新前向，近似补回（SWA Bounded Replay，0.34 的 DeepSeek-V4 实现里也有）。SWA 能这样补，是因为它每层只看最近一个窗口；GDN 的状态累积整段历史，只能存检查点。细节见[原理补充](generation-and-cache.md)。
+「命中长度 = 所有种类的状态都能在同一条边界拿回来的最长整块前缀」在别的混合结构里也成立。DeepSeek-V4.1-Flash 的全局 KV 按 128 token 一块存；滑动窗口（SWA）的状态不在最后那块里，就退一块，把最后 128 个 token 重新前向，近似补回（SWA Bounded Replay，vLLM 0.35 的 DeepSeek-V4 实现里也有）。SWA 能这样补，是因为它每层只看最近一个窗口；GDN 的状态累积整段历史，只能存检查点。细节见[原理补充](generation-and-cache.md)。
 
-**进阶 / 多机，只读。** 这组对照里缓存只在一张卡的显存里，命中多长由一个调度器说了算。SGLang 的 HiCache 把复用延伸到主机内存和外部存储，并要在 CP、PP、推测解码、PD 分离下保持命中（[LMSYS 2026-11-02](https://www.lmsys.org/blog/2026-11-02-hicache-distributed-serving/)），多出来的问题都能用这一节的词说清：各 rank 必须对命中长度取同一个值；开推测解码时草稿模型的状态也要一起恢复；存储格式（模型、KV dtype、页大小、分区）不同就不能共享，和这里 `KV_DTYPE=fp8` 让 N 翻倍是同一类约束；PD 分离后 decode 侧命中的那段不用再从 prefill 传。机制和版本边界见[原理补充](generation-and-cache.md)。这些是 SGLang 的多机能力，单卡两条轨道都不做，也不是 vLLM 0.34 的行为。
+**进阶 / 多机，只读。** 这组对照里缓存只在一张卡的显存里，命中多长由一个调度器说了算。SGLang 的 HiCache 把复用延伸到主机内存和外部存储，并要在 CP、PP、推测解码、PD 分离下保持命中（[LMSYS 2026-11-02](https://www.lmsys.org/blog/2026-11-02-hicache-distributed-serving/)），多出来的问题都能用这一节的词说清：各 rank 必须对命中长度取同一个值；开推测解码时草稿模型的状态也要一起恢复；存储格式（模型、KV dtype、页大小、分区）不同就不能共享，和这里 `KV_DTYPE=fp8` 让 N 翻倍是同一类约束；PD 分离后 decode 侧命中的那段不用再从 prefill 传。机制和版本边界见[原理补充](generation-and-cache.md)。这些是 SGLang 的多机能力，单卡两条轨道都不做，也不是 vLLM 0.35 的行为。
 
 ## 7. 每次只增加一个变量
 
 **T4** 依次尝试：`MAX_LEN=8192`、`MAX_SEQS=2/4`、`EAGER=0` 开 CUDA Graph、`MEM_UTIL=auto` 把显存上限交给 extensible KV cache、调整 `BATCHED_TOKENS`、前缀缓存、思考模式、`ASYNC_SCHED=0` 关掉异步调度。不要一次全开。更大上下文既受 KV 容量也受实际输入/输出需求影响，模型卡的长上下文建议不作为这张卡的首次验收条件。
 
-**H20** 从主线默认出发，每次改一项：`KV_DTYPE=fp8`（KV 每 token 减半，N 变成 1600，看 `GPU KV cache size` 和最大并发怎么变，同时验收质量）；`MEM_UTIL=0.90`（extensible 仍开，只是把实例上限设回 90%，对比 `GPU KV cache size`）；在命令后面加 `--no-enable-extensible-kv-cache`（整段关掉 extensible KV cache，按 0.92 预留；这个参数 0.34 才有，0.32 回退时传会报参数错误）。0.34 的 Release 说明写明这是个取舍：KV 池更大，但部分模型的 decode 会变慢（他们在 H200、并发 128 上测到 TPOT 增加 6–18%），所以这两组都要用 c1 / c16 / c64 的 `estimated_tpot_ms` 和吞吐一起比，不预设结论；加 `--gdn-prefill-backend triton`（退回拆步存状态，`cached_tokens` 应不变，比 shared-prefix 那组的 TTFT；0.32 里这个参数也有，但 0.32 的 FlashInfer 本来就拆步，这组对照只在 0.34 上有意义）；`PROFILE=27b-bf16`（同一模型，权重字节翻倍，看 decode 间隔）；`PROFILE=9b-w4a16`（T4 的同一份 checkpoint，只换 GPU）；`ASYNC_SCHED=0`（c1 和 c16 都测，比 `estimated_tpot_ms`）；`EAGER=1`；`MAX_LEN=131072` 或 `262144`；`MAX_SEQS`、`BATCHED_TOKENS`。需要引擎参数而脚本没有开关的，直接写在命令后面，例如用模型自带的 MTP 头做推测解码（[vLLM recipe](https://recipes.vllm.ai/Qwen/Qwen3.8-27B) 的写法）：
+**H20** 从主线默认出发，每次改一项：`KV_DTYPE=fp8`（KV 每 token 减半，N 变成 1600，看 `GPU KV cache size` 和最大并发怎么变，同时验收质量）；`MEM_UTIL=0.90`（extensible 仍开，只是把实例上限设回 90%，对比 `GPU KV cache size`）；在命令后面加 `--no-enable-extensible-kv-cache`（整段关掉 extensible KV cache，按 0.92 预留；这个参数 0.34 起才有，0.32 回退时传会报参数错误）。0.34 的 Release 说明写明这是个取舍：KV 池更大，但部分模型的 decode 会变慢（他们在 H200、并发 128 上测到 TPOT 增加 6–18%），所以这两组都要用 c1 / c16 / c64 的 `estimated_tpot_ms` 和吞吐一起比，不预设结论；加 `--gdn-prefill-backend triton`（换成 T4 用的 Triton/FLA 内核；0.35 里两种内核都在一次前向里导出检查点，`cached_tokens` 应不变，这组只比 GDN prefill 内核本身在 shared-prefix 那组上的 TTFT，不再包含 0.34 里「拆不拆步」的差别）；加 `--prefix-match-unit 64`（0.35 新增，命中粒度可以比 N 细，用 shared-prefix 看 `cached_tokens` 还是不是 N 的整数倍；GDN 状态在块中间怎么补以源码和计数为准，没有核对过预期数字）；`PROFILE=27b-bf16`（同一模型，权重字节翻倍，看 decode 间隔）；`PROFILE=9b-w4a16`（T4 的同一份 checkpoint，只换 GPU）；`ASYNC_SCHED=0`（c1 和 c16 都测，比 `estimated_tpot_ms`）；`EAGER=1`；`MAX_LEN=131072` 或 `262144`；`MAX_SEQS`、`BATCHED_TOKENS`。需要引擎参数而脚本没有开关的，直接写在命令后面，例如用模型自带的 MTP 头做推测解码（[vLLM recipe](https://recipes.vllm.ai/Qwen/Qwen3.8-27B) 的写法）：
 
 ```bash
 CUDA_COMPAT=1 bash scripts/serve-vllm-h20.sh --speculative-config '{"method":"mtp","num_speculative_tokens":3}'
@@ -354,7 +352,7 @@ CUDA_COMPAT=1 bash scripts/serve-vllm-h20.sh --speculative-config '{"method":"mt
 
 调 `BATCHED_TOKENS` 时记住它是 token 预算，不是时间预算：同样 1024 个新 token，接在长前缀后面时注意力要和更长的历史算，这一块更贵。DeepSeek 的 prefill 调度给每一步定一个时间预算，用拟合的代价模型（新 token 数、已算前缀长度）反解这一块能切多大（[Q&A](https://github.com/deepseek-ai/DeepInfer/blob/8b16149741a4935e1dec8cea27853f273b374c5b/doc/DeepSeek%20V4.1%20Flash%20%E6%8E%A8%E7%90%86%E9%83%A8%E7%BD%B2%20Q%26A.pdf)）。比较 token 预算时，把输入长度一起记下。
 
-换镜像就是换环境：回退到 `VLLM_VERSION=0.32.0`（`v0.32.0-cu129`）、或者从 Docker 换到原生，都要另存 digest（或 `pip freeze`）、`--help` 和全部结果，不和原来的数据混为一组。原生方式只认 vllm 0.34.0，或设了 `VLLM_VERSION=0.32.0` 时的 0.32.0（这时 H20 默认显式传 0.90，`MEM_UTIL=auto` 会被拒绝；`VLLM_IMAGE` 指向 `vllm-openai:v…` 的官方或镜像站标签时，版本号必须和 `VLLM_VERSION` 一致）；想试别的版本就另建 venv，照 `DRY_RUN=1` 打印的参数手动起服务。换环境之后仍然记第 6 节那几项：块大小、状态模式、`cached_tokens`、queries/hits，外加就绪时间和同一条 shared-prefix 的 TTFT。
+换镜像就是换环境：回退到 `VLLM_VERSION=0.32.0`（`v0.32.0-cu129`）、或者从 Docker 换到原生，都要另存 digest（或 `pip freeze`）、`--help` 和全部结果，不和原来的数据混为一组。原生方式只认 vllm 0.35.0，或设了 `VLLM_VERSION=0.32.0` 时的 0.32.0（这时 H20 默认显式传 0.90，`MEM_UTIL=auto` 会被拒绝；`VLLM_IMAGE` 指向 `vllm-openai:v…` 的官方或镜像站标签时，版本号必须和 `VLLM_VERSION` 一致）；想试别的版本就另建 venv，照 `DRY_RUN=1` 打印的参数手动起服务。换环境之后仍然记第 6 节那几项：块大小、GDN prefill 内核、`cached_tokens`、queries/hits，外加就绪时间和同一条 shared-prefix 的 TTFT。
 
 多卡是这之后的一步：Pod 能拿到多张 H20 时，再学张量并行（`--tensor-parallel-size`）、专家并行和 PD 分离，以及 DeepSeek-V4.1-Flash 这类大 MoE。现在的脚本固定 `--tensor-parallel-size 1`。
 
@@ -363,26 +361,26 @@ CUDA_COMPAT=1 bash scripts/serve-vllm-h20.sh --speculative-config '{"method":"mt
 | 阶段 / 现象 | 先看什么 | 下一步 |
 | --- | --- | --- |
 | 容器 / Pod 识别不到 GPU | 驱动、Container Toolkit 或 Pod 的 GPU 资源、第 2 节的检查 | 先修基础环境 |
-| `CUDA driver version is insufficient` / `The NVIDIA driver on your system is too old` | `nvidia-smi` 的驱动版本；检查片段里 `libcuda` 报的版本 | 驱动低于 R580：数据中心卡在 R535/R570 上加 `CUDA_COMPAT=1`，否则升级驱动，或整体回退 `VLLM_VERSION=0.32.0`（0.34 没有 cu129） |
-| 加了 `CUDA_COMPAT=1` 仍失败，或报 803 / 804 | GPU 是否数据中心卡、驱动分支是否在 NVIDIA 兼容矩阵里、`/usr/local/cuda/compat` 是否存在 | 原生 venv 要装 `cuda-compat-13-0` 并设 `CUDA_COMPAT_DIR`；仍不行就升级驱动，或整体回退 `VLLM_VERSION=0.32.0`（镜像 `v0.32.0-cu129`，第 6 节数字随之变回 0.32 的） |
-| `the provided PTX was compiled with an unsupported toolchain` | 是否在用 0.32.0 的 `-cu129` 回退配旧驱动（小版本兼容不能 JIT 新 PTX） | 换回 0.34 默认镜像加 `CUDA_COMPAT=1`，或升级驱动 |
-| 原生：pip/uv 找不到 0.34.0 | `python --version`（要 3.11–3.14） | 用 uv 托管的 Python 3.12，或改用镜像作 Pod 镜像 |
-| 原生：开始编译 llguidance、要求 Rust | `ldd --version`（低于 2.31，如 el8 的 2.28） | 用 `vllm/vllm-openai:v0.34.0` 作 Pod 镜像 |
-| 原生：装好后 `import vllm` 或启动时报 CUDA / 动态库加载错误 | `python3 -c 'import torch; print(torch.__version__)'` 是否 `+cu130` | 用 `--torch-backend=cu130` 重装；`auto` 可能按 R535 挑了 cu126 |
+| `CUDA driver version is insufficient` / `The NVIDIA driver on your system is too old` | `nvidia-smi` 的驱动版本；检查片段里 `libcuda` 报的版本 | 驱动低于 R580：数据中心卡在 R535/R570 上加 `CUDA_COMPAT=1`，否则升级驱动（R595+ 原生支持 CUDA 13.2），或整体回退 `VLLM_VERSION=0.32.0`（0.33 起没有 CUDA 12 构建） |
+| 加了 `CUDA_COMPAT=1` 仍失败，或报 803 / 804 | GPU 是否数据中心卡、驱动分支是否在 NVIDIA 兼容矩阵里、`/usr/local/cuda/compat` 是否存在 | 原生 venv 要装 `cuda-compat-13-2` 并设 `CUDA_COMPAT_DIR=/usr/local/cuda-13.2/compat`；仍不行就升级驱动，或整体回退 `VLLM_VERSION=0.32.0`（镜像 `v0.32.0-cu129`，第 6 节数字随之变回 0.32 的） |
+| `the provided PTX was compiled with an unsupported toolchain` | 是否在用 0.32.0 的 `-cu129` 回退配旧驱动，或在 R580/R590 上跑 0.35 却没开兼容（小版本兼容不能 JIT 新 PTX） | 数据中心卡用 0.35 默认镜像加 `CUDA_COMPAT=1`，或升级驱动到 R595+ |
+| 原生：pip/uv 找不到 0.35.0 | `python --version`（要 3.11–3.14） | 用 uv 托管的 Python 3.12，或改用镜像作 Pod 镜像 |
+| 原生：开始编译 llguidance、要求 Rust | `ldd --version`（低于 2.31，如 el8 的 2.28） | 用 `vllm/vllm-openai:v0.35.0` 作 Pod 镜像 |
+| 原生：装好后 `import vllm` 或启动时报 CUDA / 动态库加载错误 | `python3 -c 'import torch; print(torch.__version__)'` 是否 `+cu132` | 用 `--torch-backend=cu132` 重装；`auto` 可能按 R535 挑了 cu126 |
 | 原生：进程直接被杀，没有 Python 报错 | Pod 的内存 limit，`dmesg` 或 `kubectl describe pod` 里的 OOM 记录 | 调大 Pod 内存；这是主机内存，与显存 OOM 分开处理 |
 | 下载失败 / 磁盘不足 | 网络、缓存盘容量、模型 revision | 处理下载；不改变模型参数掩盖问题 |
 | 加载权重 OOM | 实际 GPU 空闲容量、其他进程、未量化模块 | 清理本次实验资源；T4 可选同代 4B；缩 KV 窗口不保证解决权重 OOM |
-| `no kernel image` / unsupported capability | SM75/SM90、量化内核、GDN / 普通注意力的具体栈 | 查 0.34 的支持情况；降低上下文通常无效 |
+| `no kernel image` / unsupported capability | SM75/SM90、量化内核、GDN / 普通注意力的具体栈 | 查 0.35 的支持情况；降低上下文通常无效 |
 | T4：BF16 不支持 | 命令是否带 `--dtype half`、日志里的 dtype | 检查未量化路径，不把 W4 等同 FP16 |
 | GDN / Triton 编译失败或长时间无输出 | 具体 kernel、dtype、是否仍在编译 | 保存日志与版本；不要把普通注意力开关当成 GDN 开关 |
 | KV 校验 / profiling / Graph OOM | 输入上限、调度序列数、Graph、池分配 | T4 从 2048、1 条、`EAGER=1` 起步；H20 先降 `MAX_SEQS` 或 `MAX_LEN`；逐项复测 |
-| `invalid choice: 'all'` | 是否手动传了 `--mamba-cache-mode all` | `all` 从 0.32 起就删了，0.34 里这个参数本身也已无效，去掉它 |
-| `VLLM_USE_V2_MODEL_RUNNER=0 is no longer supported` | 环境或 Pod 定义里残留的这个变量 | 删掉它；0.34 只有 Model Runner V2 |
+| `unrecognized arguments: --mamba-cache-mode …` | 是否手动传了 `--mamba-cache-mode`（旧笔记、Pod 定义） | 0.35 删了这个参数，去掉它；状态保存只看开不开前缀缓存 |
+| `VLLM_USE_V2_MODEL_RUNNER=0 is no longer supported` | 环境或 Pod 定义里残留的这个变量 | 删掉它；0.34 起只有 Model Runner V2 |
 | `gpu_memory_utilization=… caps this instance …` WARNING | 是否显式设了 `MEM_UTIL` | T4 的 0.85 是有意留的余量；不需要时用 `MEM_UTIL=auto` |
 | `Disabling the extensible KV cache: …` WARNING | 冒号后的原因、驱动版本、是否 `CUDA_COMPAT=1` | 服务照常启动，只是 KV 按 profiling 估算（不传时 0.92）；记进记录，和 `--no-enable-extensible-kv-cache` 那组的行为相同 |
 | NaN、重复、乱码 | 数值、量化兼容、模板、`finish_reason` | 先确认正确性，再测速度 |
 | reasoning 很长、答案为空 | thinking、`max_tokens`、上下文、reasoning/content 字段 | 先关 thinking 打通；再扩大输出预算并检查截断 |
-| prefix 无收益 | 日志里的 N 和模式行、`cached_tokens`、共享段是否长于 N | 记录为未成立的实验条件 |
+| prefix 无收益 | 日志里的 N、是否真的开了前缀缓存（`non-default args`）、`cached_tokens`、共享段是否长于 N | 记录为未成立的实验条件 |
 
 T4 可手动做同代备用实验，脚本不会自动切换：
 
@@ -395,21 +393,21 @@ python3 examples/stream-bench.py --model qwen3.5-4b --requests 1 --warmup 0 --sh
 
 ## 9. 可选的逐次前向观测
 
-这是 **Qwen3.5-4B FP16** 的独立五步实验，两台机器都可以尝试（没有在 T4 或 H20 上实测）；先停止服务。使用 full multimodal class 的文本输入路径，不把 9B compressed checkpoint 当成普通全精度 HF 权重直接加载。脚本要 transformers ≥ 5.2（`Qwen3_5ForConditionalGeneration` 从这一版起才有）；0.18.1 要求 transformers < 5，在它的镜像里会 ImportError；0.34 要求 transformers ≥ 5.16.1、< 5.23，镜像可以直接用。
+这是 **Qwen3.5-4B FP16** 的独立五步实验，两台机器都可以尝试（没有在 T4 或 H20 上实测）；先停止服务。使用 full multimodal class 的文本输入路径，不把 9B compressed checkpoint 当成普通全精度 HF 权重直接加载。脚本要 transformers ≥ 5.2（`Qwen3_5ForConditionalGeneration` 从这一版起才有）；0.18.1 要求 transformers < 5，在它的镜像里会 ImportError；0.35 要求 transformers ≥ 5.16.1、< 5.26（CI 用 5.25.1），镜像可以直接用。
 
 ```bash
 mkdir -p "$PWD/.cache/huggingface"
 docker run --rm --gpus device=0 --ipc=host \
   -v "$PWD:/work" -w /work \
   -v "$PWD/.cache/huggingface:/root/.cache/huggingface" \
-  --entrypoint python3 vllm/vllm-openai:v0.34.0 \
+  --entrypoint python3 vllm/vllm-openai:v0.35.0 \
   examples/trace-generation.py --steps 5
 # 驱动 R535/R570：在镜像名前加
 #   -e LD_LIBRARY_PATH=/usr/local/cuda/compat:/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/cuda/lib64
 # Pod 里（镜像即 vllm/vllm-openai）：python3 examples/trace-generation.py --steps 5
 ```
 
-transformers 5.x 的缓存里，全注意力层是 `DynamicLayer`（`keys` / `values` 随 token 增长），GDN 层是 `LinearAttentionLayer`（`conv_states` / `recurrent_states` 按状态序号存，形状不随 token 变）。脚本两种都打印；在 transformers 5.19 和 5.22 上用随机初始化的小模型验证过输出（不是 4B 的真实数）。注意 HF 的卷积状态保留整个卷积核宽度（4），vLLM 只存 3，两边的形状不必相同。
+transformers 5.x 的缓存里，全注意力层是 `DynamicLayer`（`keys` / `values` 随 token 增长），GDN 层是 `LinearAttentionLayer`（`conv_states` / `recurrent_states` 按状态序号存，形状不随 token 变）。脚本两种都打印；在 transformers 5.19、5.22 和 5.25.1 上用随机初始化的小模型验证过输出（不是 4B 的真实数）。5.25.1 会多打一条 `past_key_values` 改名为 `cache` 的弃用提示，不影响输出。注意 HF 的卷积状态保留整个卷积核宽度（4），vLLM 只存 3，两边的形状不必相同。
 
 第二次追加 `--no-cache`，观察每次输入长度。代码只打印实际 cache 对象公开的张量；没有公开形状不等于没有状态。HF 普通注意力 `eager` 也不保证 GDN 不使用额外内核（没装 flash-linear-attention 时会退回 PyTorch 参考实现，很慢）；这项同样未做真实 GPU 验证。不要用这个逐步打印实验比较引擎吞吐。
 
@@ -417,7 +415,7 @@ transformers 5.x 的缓存里，全注意力层是 `DynamicLayer`（`keys` / `va
 
 ## 10. 用 SGLang 0.5.23 做对照
 
-**版本事实（2026-10-30 核对，2026-11-18 复核仍是最新正式版）。** SGLang 0.5.23 的 git tag（指向 `297e54f`，上海时间 2026-10-30 08:13）和 PyPI wheel（同日 09:34 上传）先出；GitHub 的 [Release 说明页](https://github.com/sgl-project/sglang/releases/tag/v0.5.23)晚几天，于上海时间 2026-11-03 06:14（UTC 11-02 22:14）发布，现已可查。官方镜像 `lmsysorg/sglang:v0.5.23` 是 CUDA 13.0.3，入口是 NVIDIA 的 `nvidia_entrypoint.sh`，后面直接跟 `sglang serve …`。[安装文档](https://docs.sglang.io/docs/get-started/install)写明 SGLang 只支持 CUDA 13，`v0.5.19-cu129` 是最后一个 CUDA 12 镜像。wheel 要 Python ≥ 3.11、glibc ≥ 2.34（`manylinux_2_34`），el8 装不上，Pod 里同样用镜像。依赖 torch 2.14.1、transformers 5.19.0，和 vLLM 0.34 的 torch 2.14.0 只差一个补丁版本，但 pip 会互相改动对方的钉点，**两个引擎仍不要装进同一个环境**。SGLang 社区对 1.0 的预告不是发布：2026-11-18 时 GitHub Release、PyPI 和 Docker Hub 上最新的都是 0.5.23，本手册不跟预告改钉点。
+**版本事实（2026-10-30 核对 0.5.23；2026-12-09 复核时 1.0.0 已发布）。** SGLang 0.5.23 的 git tag（指向 `297e54f`，上海时间 2026-10-30 08:13）和 PyPI wheel（同日 09:34 上传）先出；GitHub 的 [Release 说明页](https://github.com/sgl-project/sglang/releases/tag/v0.5.23)晚几天，于上海时间 2026-11-03 06:14（UTC 11-02 22:14）发布，现已可查。官方镜像 `lmsysorg/sglang:v0.5.23` 是 CUDA 13.0.3，入口是 NVIDIA 的 `nvidia_entrypoint.sh`，后面直接跟 `sglang serve …`。[安装文档](https://docs.sglang.io/docs/get-started/install)写明 SGLang 只支持 CUDA 13，`v0.5.19-cu129` 是最后一个 CUDA 12 镜像。wheel 要 Python ≥ 3.11、glibc ≥ 2.34（`manylinux_2_34`），el8 装不上，Pod 里同样用镜像。依赖 torch 2.14.1、transformers 5.19.0，和 vLLM 0.35 的 torch 2.14.0 只差一个补丁版本，但 pip 会互相改动对方的钉点，**两个引擎仍不要装进同一个环境**。SGLang 1.0.0 现已正式发布：PyPI wheel 于上海时间 2026-12-01 17:44 上传，[GitHub Release](https://github.com/sgl-project/sglang/releases/tag/v1.0.0) 于 2026-12-05 06:25 发布，Docker Hub 上有 `lmsysorg/sglang:v1.0.0`。这一节的命令、参数名和默认值是按 0.5.23 核对的，还没有按 1.0 逐项复核，所以本手册暂时仍钉 0.5.23；想换 1.0，就当成一个新环境，先对照它的 Release 说明确认下面用到的参数和默认值，再把版本写进记录。
 
 **T4：只读不跑。** 本仓库没有 SGLang + Qwen3.5-9B + W4A16 + T4 的核对过的配方。官方文档说 FlashInfer 在 SM75 上出问题时改用 `--attention-backend triton --sampling-backend pytorch`，但 W4A16 加载、FP16、GDN 在 SM75 上的内核要一起成立，加上 CUDA 13 对驱动的要求，任何一项不成立就停，把缺口写进记录。不要照抄 BF16、262144 上下文的命令。
 
@@ -444,9 +442,9 @@ python3 examples/stream-bench.py --base-url http://127.0.0.1:30000/v1 --model qw
   --requests 1 --warmup 0 --show-output
 ```
 
-先把 vLLM 记录抄到一边：就绪时间（注明 Docker 还是原生）、块大小 N、Mamba 模式那一行、`cached_tokens` 序列、shared-prefix 开关两组的 TTFT、激活 / KV dtype、注意力后端。然后只比下面三段：
+先把 vLLM 记录抄到一边：就绪时间（注明 Docker 还是原生）、块大小 N、GDN prefill 内核那一行、`cached_tokens` 序列、shared-prefix 开关两组的 TTFT、激活 / KV dtype、注意力后端。然后只比下面三段：
 
-- **就绪时间。** 权重从磁盘进 GPU 的等待，和请求的 TTFT 不是一回事。SGLang 的 InstantTensor 加载器针对前一段，项目报告称加载约快 10 倍；同页的测量是 DeepSeek-R1、8×H200、50 GB/s 存储，从 160 s 降到 15.3 s，不是 27B，也不是 H20。0.34 的 vLLM 也把 `instanttensor` 列为依赖。你能比的是同一块盘、同一份权重上的就绪时间。
+- **就绪时间。** 权重从磁盘进 GPU 的等待，和请求的 TTFT 不是一回事。SGLang 的 InstantTensor 加载器针对前一段，项目报告称加载约快 10 倍；同页的测量是 DeepSeek-R1、8×H200、50 GB/s 存储，从 160 s 降到 15.3 s，不是 27B，也不是 H20。0.35 的 vLLM 也把 `instanttensor` 列为依赖。你能比的是同一块盘、同一份权重上的就绪时间。
 - **同一条 shared-prefix 的 TTFT 和缓存命中。** 协议与第 6 节相同：顺序、预热、只改 user 后缀。SGLang 的 KV 按 token 进 Radix 树，GDN 状态另按 `--mamba-radix-cache-strategy` 和 `--mamba-track-interval`（默认 256）存，命中粒度和 vLLM 的 N 不是一回事；两边都以 usage 里的 `cached_tokens` 和各自的 `/metrics`（SGLang 是 `sglang:cache_hit_rate`、`sglang:cached_tokens_total`）为准。上面的命令不带 `--enable-hierarchical-cache`：HiCache 会把放不下的前缀留在主机内存里，命中就不再只取决于显存，和 vLLM 那组比的就不是同一件事。两引擎都能跑通之前，不做吞吐胜负。
 - **prefill 与 decode 是否还挤在同一步。** 单卡拆不开。PD 分离把长 prompt 的 prefill 和持续的 decode 放到不同实例，用搬走 KV 换掉「重算 prompt」和「decode 被 prefill 挡住」。SGLang 在长 prompt 负载上报告过吞吐最多增加 27%、p95 TTFT 降到约一半，那是他们的测量。单卡上能看到的，是第 5 节里 TTFT 与 token 间隔怎样一起变。
 
@@ -454,17 +452,17 @@ python3 examples/stream-bench.py --base-url http://127.0.0.1:30000/v1 --model qw
 
 低延迟插件（PDL、GEMM 收尾里的 all-reduce、AMD monokernel）要 GB300 / MI355X 这一档的 GPU，两条轨道都不打开。只有两引擎都用同一 checkpoint/revision、精度、长度、采样与前缀条件跑通之后，才把吞吐放在一起比。
 
-## 官方依据（核对日期 2026-11-18）
+## 官方依据（核对日期 2026-12-09）
 
-实验命令对照 vLLM v0.34.0 与 SGLang v0.5.23。正文里的外部测量分别来自 vLLM 与 SGLang 各自的 Release 说明和 LMSYS 文章，都不是 T4 或 H20 上的结果。
+实验命令对照 vLLM v0.35.0 与 SGLang v0.5.23。正文里的外部测量分别来自 vLLM 与 SGLang 各自的 Release 说明和 LMSYS 文章，都不是 T4 或 H20 上的结果。
 
-- [vLLM v0.34.0 发布说明](https://github.com/vllm-project/vllm/releases/tag/v0.34.0)（上海时间 2026-11-17 07:22 发布，即 UTC 2026-11-16 23:22；`prerelease: false`，tag 指向 `0c57b41`；PyPI 同日 07:50 上传）：extensible KV cache 默认开启及其 TPOT 取舍（[#56492](https://github.com/vllm-project/vllm/pull/56492)）、默认块大小 64（[#63231](https://github.com/vllm-project/vllm/pull/63231)）、删除 Model Runner V1（[#63373](https://github.com/vllm-project/vllm/pull/63373)）、只有 CUDA 13.0 的 wheel 与镜像。[PyPI 上的 0.34.0](https://pypi.org/project/vllm/0.34.0/#files)：x86_64 wheel 为 `manylinux_2_28`，Python 3.11–3.14。[0.33.0 发布说明](https://github.com/vllm-project/vllm/releases/tag/v0.33.0rc3)（Release 名为 v0.33.0，挂在 `v0.33.0rc3` 这个 tag 上，上海时间 2026-11-02 18:10 发布）：停发 CUDA 12.9 wheel 与 `-cu129` 镜像（[#62575](https://github.com/vllm-project/vllm/pull/62575)），FlashInfer GDN prefill 内部检查点（[#60050](https://github.com/vllm-project/vllm/pull/60050)）。
-- 0.34 源码：[cache 配置](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/config/cache.py)（`DEFAULT_BLOCK_SIZE = 64`、`resolved_gpu_memory_utilization`、`align` / `none`、`prefix_cache_retention_interval`）；[extensible KV cache 的开关判定](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/config/vllm.py)（`_resolve_extensible_kv_cache`，同文件还有异步调度的默认与关闭条件）与 [warmup 后的提交和 `gpu_memory_utilization` 警告](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/v1/worker/extensible_kv_cache.py)；[混合块大小对齐](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/platforms/interface.py)（`_align_hybrid_block_size`、`update_block_size_for_backend`，以及 `VLLM_USE_V2_MODEL_RUNNER` 的启动检查）；[GDN prefill 后端选择与 FlashInfer 检查点](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py)；[调度器的检查点停靠点](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/v1/core/sched/scheduler.py)；[Mamba 模式与 Qwen3.5 状态 dtype](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/model_executor/models/config.py)；[`--mamba-cache-mode` 弃用与服务默认批大小](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/engine/arg_utils.py)；[注意力后端优先级](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/platforms/cuda.py)、[FlashAttention 的最小块](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/v1/attention/backends/flash_attn.py)与 [FlashInfer 的 SM75 门槛](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/v1/attention/backends/flashinfer.py)；[W4A16 内核顺序](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/model_executor/kernels/linear/__init__.py)；[构建架构列表](https://github.com/vllm-project/vllm/blob/v0.34.0/CMakeLists.txt)与 [Dockerfile](https://github.com/vllm-project/vllm/blob/v0.34.0/docker/Dockerfile)（含 7.5 与 9.0）；[依赖钉点](https://github.com/vllm-project/vllm/blob/v0.34.0/requirements/common.txt)（transformers）与 [CUDA 依赖](https://github.com/vllm-project/vllm/blob/v0.34.0/requirements/cuda.txt)（torch 2.14.0、instanttensor）；[`vllm serve` 把位置参数写回 `--model`](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/entrypoints/cli/serve.py)，[`api_server` 模块已弃用](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/entrypoints/openai/api_server.py)；[prefix cache 指标](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/v1/metrics/loggers.py)。
-- [0.34 安装文档](https://github.com/vllm-project/vllm/blob/v0.34.0/docs/getting_started/installation/gpu.cuda.inc.md)：算力 7.5 及以上；CUDA 13 镜像正常需要 R580，兼容模式支持 R535 与 R570，只限专业和数据中心卡（同一文件开头几处「CUDA 12.9 构建」的写法已过时，见第 2 节）。[NVIDIA 前向兼容](https://docs.nvidia.com/deploy/cuda-compatibility/forward-compatibility.html)：`cuda-compat-13-0` 与 535+、570+ 兼容，示例输出为 Tesla T4，错误码 803 / 804，PTX JIT 不受小版本兼容那条限制；同页 Table 4 把 `cuda-compat-13-x` 下的 `cuMemMap*` 标为可用，脚注要求查询 `CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR_SUPPORTED` 与 `CU_DEVICE_ATTRIBUTE_VIRTUAL_ADDRESS_MANAGEMENT_SUPPORTED`；[vLLM 的 VMM 可用性探测](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/utils/vmm_driver.py)（`vmm_unavailable_reason`）与[探测失败时关掉 extensible KV cache 的 WARNING](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/v1/executor/abstract.py)；[vLLM 的兼容开关实现](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/env_override.py)与[默认 fork 的进程方式](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/envs.py)。[PyTorch 的 torch 2.14.0 构建](https://download.pytorch.org/whl/torch/)：cu126 / cu130 / cu132，没有 cu129。
-- 回退：[vLLM v0.32.0 发布说明](https://github.com/vllm-project/vllm/releases/tag/v0.32.0)（默认 CUDA 13.0，另有 `-cu129` 镜像和 wheel，torch 2.13.0）与[上一版手册](https://github.com/evenchen6/vllm-sglang-handbook/tree/afbaa89/docs/t4-qwen35-lab.md)（按 0.32.0 写的块大小与预期）；[PR #36579](https://github.com/vllm-project/vllm/pull/36579) 描述了 Marlin 在 SM90 上只带 PTX、cu129 配旧驱动时报错的情形。
-- [0.34 APC 说明](https://docs.vllm.ai/en/v0.34.0/features/automatic_prefix_caching/)与 [0.34 benchmark CLI](https://docs.vllm.ai/en/v0.34.0/benchmarking/cli/)。
+- [vLLM v0.35.0 发布说明](https://github.com/vllm-project/vllm/releases/tag/v0.35.0)（上海时间 2026-12-08 19:07 发布，即 UTC 2026-12-08 11:07；`prerelease: false`，tag 指向 `4cc0dd4`；PyPI 同日 19:13 上传）：默认构建从 CUDA 13.0.3 换成 13.2.1（[#55387](https://github.com/vllm-project/vllm/pull/55387)）、镜像 Python 3.14（[#68457](https://github.com/vllm-project/vllm/pull/68457)）、删除 `--mamba-cache-mode`（[#63830](https://github.com/vllm-project/vllm/pull/63830)）、Triton GDN prefill 导出检查点（[#65186](https://github.com/vllm-project/vllm/pull/65186)）、块中间续算（[#66938](https://github.com/vllm-project/vllm/pull/66938)）、启动时的后端汇总表（[#67526](https://github.com/vllm-project/vllm/pull/67526)）、`api_server` 入口计划在 v0.37.0 删除（[#66688](https://github.com/vllm-project/vllm/pull/66688)）、transformers < 5.26（[#71120](https://github.com/vllm-project/vllm/pull/71120)）。[PyPI 上的 0.35.0](https://pypi.org/project/vllm/0.35.0/#files)：x86_64 wheel 为 `manylinux_2_28`，Python 3.11–3.14；GitHub Release 附件里 CUDA 的只有这一种，其余是 CPU / XPU 构建；[`wheels.vllm.ai/0.35.0/`](https://wheels.vllm.ai/0.35.0/) 只有 `cu132`、`cpu`、`xpu`。上一版钉点：[vLLM v0.34.0 发布说明](https://github.com/vllm-project/vllm/releases/tag/v0.34.0)（extensible KV cache [#56492](https://github.com/vllm-project/vllm/pull/56492)、默认块大小 64 [#63231](https://github.com/vllm-project/vllm/pull/63231)、删除 Model Runner V1 [#63373](https://github.com/vllm-project/vllm/pull/63373)）；[0.33.0 发布说明](https://github.com/vllm-project/vllm/releases/tag/v0.33.0rc3)（Release 名为 v0.33.0，挂在 `v0.33.0rc3` 这个 tag 上）：停发 CUDA 12.9 wheel 与 `-cu129` 镜像（[#62575](https://github.com/vllm-project/vllm/pull/62575)），FlashInfer GDN prefill 内部检查点（[#60050](https://github.com/vllm-project/vllm/pull/60050)）。
+- 0.35 源码：[cache 配置](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/config/cache.py)（`DEFAULT_BLOCK_SIZE = 64`、`prefix_match_unit`、`prefix_cache_retention_interval`）；[extensible KV cache 的开关判定](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/config/vllm.py)（同文件还有异步调度的默认与关闭条件）与 [warmup 后的提交和 `gpu_memory_utilization` 警告](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/worker/extensible_kv_cache.py)；[混合块大小对齐](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/platforms/interface.py)（`_align_hybrid_block_size`，以及 `VLLM_USE_V2_MODEL_RUNNER` 的启动检查）；[GDN prefill 后端选择与日志](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py)；[调度器的检查点停靠点与交汇点](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/core/sched/scheduler.py)（`_mamba_block_aligned_split`）；[Qwen3.5 的状态 dtype](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/model_executor/models/config.py)；[服务默认批大小](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/engine/arg_utils.py)；[后端汇总表](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/model_executor/model_loader/utils.py)（`log_layer_backends`）与[表的格式](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/model_inspection.py)；[注意力后端优先级](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/platforms/cuda.py)、[FlashAttention 的最小块](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/attention/backends/flash_attn.py)与 [FlashInfer 的 SM75 门槛](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/attention/backends/flashinfer.py)；[W4A16 内核顺序](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/model_executor/kernels/linear/__init__.py)；[构建架构列表](https://github.com/vllm-project/vllm/blob/v0.35.0/CMakeLists.txt)与 [Dockerfile](https://github.com/vllm-project/vllm/blob/v0.35.0/docker/Dockerfile)（CUDA 13.2.1、Python 3.14、`TORCH_CUDA_ARCH_LIST` 含 7.5 与 9.0、安装 `cuda-compat-13-2`）；[依赖钉点](https://github.com/vllm-project/vllm/blob/v0.35.0/requirements/common.txt)（transformers、llguidance）与 [CUDA 依赖](https://github.com/vllm-project/vllm/blob/v0.35.0/requirements/cuda.txt)（torch 2.14.0、instanttensor）；[`vllm serve` 把位置参数写回 `--model`](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/entrypoints/cli/serve.py)，[`api_server` 模块已弃用](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/entrypoints/openai/api_server.py)；[prefix cache 指标](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/metrics/loggers.py)。
+- [0.35 安装文档](https://github.com/vllm-project/vllm/blob/v0.35.0/docs/getting_started/installation/gpu.cuda.inc.md)：算力 7.5 及以上；0.32.0 是最后一个带 CUDA 12.9 二进制的版本；CUDA 13 镜像正常需要 R580，兼容模式支持 R535 与 R570，只限专业和数据中心卡（同一文件的 pip 示例和「compiled with CUDA 13.0」仍是 0.34 的写法，见第 2 节）。[NVIDIA 前向兼容](https://docs.nvidia.com/deploy/cuda-compatibility/forward-compatibility.html)：`cuda-compat-13-2` 与 535+、570+、580+、590+ 兼容，原生 CUDA 13.2 要 595+，示例输出为 Tesla T4，错误码 803 / 804；同页 Table 4 把 `cuda-compat-13-x` 下的 `cuMemMap*` 标为可用，脚注要求查询 `CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR_SUPPORTED` 与 `CU_DEVICE_ATTRIBUTE_VIRTUAL_ADDRESS_MANAGEMENT_SUPPORTED`。[NVIDIA 小版本兼容](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html)：CUDA 13.x 最低 R580、CUDA 12.x 最低 R525，编译成 PTX 的代码不能在更旧的驱动上 JIT。[NVIDIA 的 RHEL8 CUDA 源](https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/)：有 `cuda-compat-13-2`（含 595.58.03）。[vLLM 的 VMM 可用性探测](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/utils/vmm_driver.py)与[探测失败时关掉 extensible KV cache 的 WARNING](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/executor/abstract.py)；[vLLM 的兼容开关实现](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/env_override.py)（默认找 `/usr/local/cuda-<torch 的 CUDA 版本>/compat`）与[默认 fork 的进程方式](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/envs.py)。[PyTorch 的 torch 2.14.0 构建](https://download.pytorch.org/whl/torch/)：cu126 / cu130 / cu132，没有 cu129。
+- 回退：[vLLM v0.32.0 发布说明](https://github.com/vllm-project/vllm/releases/tag/v0.32.0)（默认 CUDA 13.0，另有 `-cu129` 镜像和 wheel，torch 2.13.0）与[按 0.32 写的那版手册](https://github.com/evenchen6/vllm-sglang-handbook/tree/afbaa89/docs/t4-qwen35-lab.md)（块大小与预期）；[PR #36579](https://github.com/vllm-project/vllm/pull/36579) 描述了 Marlin 在 SM90 上只带 PTX、cu129 配旧驱动时报错的情形。
+- [0.35 APC 说明](https://docs.vllm.ai/en/v0.35.0/features/automatic_prefix_caching/)与 [0.35 benchmark CLI](https://docs.vllm.ai/en/v0.35.0/benchmarking/cli/)。
 - 模型：[Qwen3.5-9B 模型卡](https://huggingface.co/Qwen/Qwen3.5-9B)、[RedHatAI W4A16 模型卡](https://huggingface.co/RedHatAI/Qwen3.5-9B-quantized.w4a16)（评估环境 vLLM 0.18.1）与[该 revision 的量化配置](https://huggingface.co/RedHatAI/Qwen3.5-9B-quantized.w4a16/blob/a398088c4228b0ae0c8c78df88fd1e4bf445f068/config.json)；[Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) 与 [FP8 版](https://huggingface.co/Qwen/Qwen3.8-27B-FP8)的模型卡和[固定 revision 的 config](https://huggingface.co/Qwen/Qwen3.8-27B-FP8/blob/017b9c7af6b5689d5dd426a76e0bc077eb5ca20a/config.json)；[vLLM recipe](https://recipes.vllm.ai/Qwen/Qwen3.8-27B)（`--reasoning-parser qwen3`、MTP 写法、单张 Hopper 用 TP1）。
-- SGLang：[安装指南](https://docs.sglang.io/docs/get-started/install)（只支持 CUDA 13、SM75 的后备参数）、[Qwen3.8-27B cookbook](https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B)（H200 配方、GDN 状态池与 `--mamba-full-memory-ratio`）、[v0.5.23 tag](https://github.com/sgl-project/sglang/tree/v0.5.23)、[v0.5.23 Release 说明](https://github.com/sgl-project/sglang/releases/tag/v0.5.23)（上海时间 2026-11-03 06:14 发布）、[PyPI 上的 0.5.23](https://pypi.org/project/sglang/0.5.23/#files)；[SGLang 对 InstantTensor 与 PD 的报告](https://github.com/sgl-project/sglang/releases/tag/v0.5.22)：第 10 节里的加载时间和长 prompt PD 数字。
+- SGLang：[安装指南](https://docs.sglang.io/docs/get-started/install)（只支持 CUDA 13、SM75 的后备参数）、[Qwen3.8-27B cookbook](https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B)（H200 配方、GDN 状态池与 `--mamba-full-memory-ratio`）、[v0.5.23 tag](https://github.com/sgl-project/sglang/tree/v0.5.23)、[v0.5.23 Release 说明](https://github.com/sgl-project/sglang/releases/tag/v0.5.23)（上海时间 2026-11-03 06:14 发布）、[PyPI 上的 0.5.23](https://pypi.org/project/sglang/0.5.23/#files)；[v1.0.0 Release 说明](https://github.com/sgl-project/sglang/releases/tag/v1.0.0)（上海时间 2026-12-05 06:25 发布，本手册尚未按它复核）；[SGLang 对 InstantTensor 与 PD 的报告](https://github.com/sgl-project/sglang/releases/tag/v0.5.22)：第 10 节里的加载时间和长 prompt PD 数字。
 - 硬件：[NVIDIA T4 规格](https://www.nvidia.com/en-us/data-center/tesla-t4/)。H20 没有 NVIDIA 官网产品页，屋顶线用的 4.0 TB/s、148 / 296 TFLOPS 来自服务器厂商与媒体流传的规格表（例如 [Tom's Hardware 转述的规格](https://www.tomshardware.com/tech-industry/nvidia-readies-new-ai-and-hpc-gpus-for-china-market-report)），只作估算。
 - [LMSYS：低延迟内核](https://www.lmsys.org/blog/2026-10-18-sglang-low-latency-mode)：PDL、GEMM 收尾 all-reduce、monokernel，以及 GB300 / MI355X 上的 AgentX 数字。
 - [LMSYS：HiCache 与多种并行、分布式服务](https://www.lmsys.org/blog/2026-11-02-hicache-distributed-serving/)（2026-11-02）：第 6 节的多机旁注与第 10 节不开 `--enable-hierarchical-cache` 的理由。
