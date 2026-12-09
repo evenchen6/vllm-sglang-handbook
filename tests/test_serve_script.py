@@ -13,7 +13,7 @@ T4 = ROOT / "scripts/serve-vllm-t4.sh"
 H20 = ROOT / "scripts/serve-vllm-h20.sh"
 BASH = shutil.which("bash")
 CACHE = f"{ROOT}/.cache/huggingface"
-IMAGE = "vllm/vllm-openai:v0.34.0"
+IMAGE = "vllm/vllm-openai:v0.35.0"
 FALLBACK_IMAGE = "vllm/vllm-openai:v0.32.0-cu129"
 COMPAT_DIR = "/usr/local/cuda/compat"
 ENGINE_T4_9B = [
@@ -250,8 +250,8 @@ class ServeScriptTests(unittest.TestCase):
             {"name": "native, empty LD_LIBRARY_PATH", "env": {}, "path": COMPAT_DIR, "dir": COMPAT_DIR},
             {"name": "native, existing LD_LIBRARY_PATH", "env": {"LD_LIBRARY_PATH": "/opt/lib"},
              "path": f"{COMPAT_DIR}:/opt/lib", "dir": COMPAT_DIR},
-            {"name": "native, CUDA_COMPAT_DIR", "env": {"CUDA_COMPAT_DIR": "/usr/local/cuda-13.0/compat"},
-             "path": "/usr/local/cuda-13.0/compat", "dir": "/usr/local/cuda-13.0/compat"},
+            {"name": "native, CUDA_COMPAT_DIR", "env": {"CUDA_COMPAT_DIR": "/usr/local/cuda-13.2/compat"},
+             "path": "/usr/local/cuda-13.2/compat", "dir": "/usr/local/cuda-13.2/compat"},
         ]
         for case in cases:
             with self.subTest(case["name"]):
@@ -274,6 +274,7 @@ class ServeScriptTests(unittest.TestCase):
              "env": {"VLLM_VERSION": "0.32.0", "RUNTIME": "native"}, "hint": False},
             {"name": "535 native", "driver": "535.247.01", "env": {"RUNTIME": "native"}, "hint": True},
             {"name": "580 driver", "driver": "580.95.05", "env": {}, "hint": False},
+            {"name": "595 driver", "driver": "595.58.03", "env": {}, "hint": False},
             {"name": "unparsable output", "driver": "N/A", "env": {}, "hint": False},
         ]
         for case in cases:
@@ -305,6 +306,7 @@ class ServeScriptTests(unittest.TestCase):
             (T4, {"ASYNC_SCHED": "on"}), (T4, {"PROFILE": "9b-bf16"}), (T4, {"CUDA_COMPAT": "yes"}),
             (T4, {"PROFILE": "27b-fp8"}), (H20, {"PROFILE": "4b-fp16"}), (H20, {"PREFIX_CACHE": "on"}),
             (SHARED, {"MACHINE": "a100"}), (T4, {"VLLM_VERSION": "0.33.0"}), (H20, {"VLLM_VERSION": "0.18.1"}),
+            (T4, {"VLLM_VERSION": "0.34.0"}), (H20, {"VLLM_IMAGE": "vllm/vllm-openai:v0.34.0"}),
             (T4, {"MEM_UTIL": "85"}), (T4, {"MEM_UTIL": "0"}), (T4, {"MEM_UTIL": "0.0"}),
             (H20, {"MEM_UTIL": "1.5"}), (H20, {"MEM_UTIL": "0.9x"}), (H20, {"MEM_UTIL": "-0.5"}),
             (H20, {"VLLM_VERSION": "0.32.0", "MEM_UTIL": "auto"}),
@@ -322,18 +324,19 @@ class ServeScriptTests(unittest.TestCase):
                 result = run(script, DRY_RUN="1", RUNTIME="native", PYTHON="/missing/python")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(f"Machine: {machine}\n", result.stdout)
-                self.assertIn("Runtime: native\nPython: /missing/python (needs vllm==0.34.0)", result.stdout)
+                self.assertIn("Runtime: native\nPython: /missing/python (needs vllm==0.35.0)", result.stdout)
 
     def test_native_execs_checked_interpreter(self):
         cases = [
-            {"name": "pinned", "script": T4, "found": "0.34.0", "code": 0, "engine": ENGINE_T4_9B},
+            {"name": "pinned", "script": T4, "found": "0.35.0", "code": 0, "engine": ENGINE_T4_9B},
+            {"name": "previous 0.34 pin", "script": H20, "found": "0.34.0", "code": 1},
             {"name": "fallback cu129 build", "script": H20, "found": "0.32.0+cu129", "code": 0,
              "env": {"VLLM_VERSION": "0.32.0"}, "engine": ENGINE_H20_27B_FP8_FALLBACK},
             {"name": "previous pin without the fallback switch", "script": H20, "found": "0.32.0+cu129",
              "code": 1},
             {"name": "old pin", "script": T4, "found": "0.18.1", "code": 1},
             {"name": "not installed", "script": H20, "found": "", "code": 1},
-            {"name": "fallback not installed", "script": T4, "found": "0.34.0", "code": 1,
+            {"name": "fallback not installed", "script": T4, "found": "0.35.0", "code": 1,
              "env": {"VLLM_VERSION": "0.32.0"}},
         ]
         for case in cases:
@@ -348,7 +351,7 @@ class ServeScriptTests(unittest.TestCase):
                     self.assertIn("vllm-0.32.0+cu129-cp38-abi3-manylinux_2_28_x86_64.whl' --torch-backend=cu129",
                                   result.stderr)
                 if case["code"] and "env" not in case:
-                    self.assertIn("uv pip install 'vllm==0.34.0' --torch-backend=cu130", result.stderr)
+                    self.assertIn("uv pip install 'vllm==0.35.0' --torch-backend=cu132", result.stderr)
                     self.assertIn(f"{IMAGE} as the pod image", result.stderr)
                 if case["code"]:
                     self.assertIn(f"found: {case['found'] or 'none'}", result.stderr)
@@ -367,14 +370,14 @@ class ServeScriptTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             python = fake_executable(directory, "python", FAKE_PYTHON)
             missing = Path(directory) / "missing-compat"
-            result = run(H20, RUNTIME="native", PYTHON=str(python), FAKE_VLLM="0.34.0", CUDA_COMPAT="1",
+            result = run(H20, RUNTIME="native", PYTHON=str(python), FAKE_VLLM="0.35.0", CUDA_COMPAT="1",
                          CUDA_COMPAT_DIR=str(missing), HF_CACHE_DIR=str(Path(directory) / "hf"))
             self.assertEqual(result.returncode, 1)
             self.assertIn(f"forward-compatibility libraries in {missing}", result.stderr)
 
             compat = Path(directory) / "compat"
             compat.mkdir()
-            result = run(H20, RUNTIME="native", PYTHON=str(python), FAKE_VLLM="0.34.0", CUDA_COMPAT="1",
+            result = run(H20, RUNTIME="native", PYTHON=str(python), FAKE_VLLM="0.35.0", CUDA_COMPAT="1",
                          CUDA_COMPAT_DIR=str(compat), LD_LIBRARY_PATH="/opt/lib",
                          HF_CACHE_DIR=str(Path(directory) / "hf"))
             self.assertEqual(result.returncode, 0, result.stderr)
