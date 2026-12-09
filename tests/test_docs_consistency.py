@@ -11,6 +11,9 @@ FALLBACK_VERSION = "0.32.0"
 IMAGE_TAG = re.compile(r"vllm/vllm-openai:v(\d+\.\d+\.\d+)([-\w.]*)")
 PIP_PIN = re.compile(r"vllm==(\d+\.\d+\.\d+)")
 CUDA12_BUILD = re.compile(r"v?(\d+)\.(\d+)\.\d+(?:-cu12\d|\+cu12\d)")
+TORCH_BACKEND = re.compile(r"--torch-backend=(\w+)")
+# The only CUDA build PyPI ships for the pinned release.
+DEFAULT_TORCH_BACKEND = "cu132"
 
 
 def default_version():
@@ -49,6 +52,17 @@ class DocsConsistencyTest(unittest.TestCase):
                 if major == 0 and minor > 32:
                     self.fail(f"{path.relative_to(ROOT)}: {match.group(0)} was never published (0.33+ is CUDA 13 only)")
 
+    def test_default_install_commands_use_the_release_cuda_build(self):
+        lines = [(where, match.string) for where, match in occurrences(PIP_PIN)]
+        script = [(f"{SCRIPT.relative_to(ROOT)}:{n}", line) for n, line in enumerate(SCRIPT.read_text().splitlines(), 1)
+                  if "vllm==" in line]
+        checked = 0
+        for where, line in [*lines, *script]:
+            for match in TORCH_BACKEND.finditer(line):
+                checked += 1
+                self.assertEqual(match.group(1), DEFAULT_TORCH_BACKEND, f"{where}: {line.strip()}")
+        self.assertTrue(checked)
+
     def test_lab_and_readme_name_the_pinned_version_first(self):
         version = default_version()
         for name in ("README.md", "docs/t4-qwen35-lab.md"):
@@ -58,7 +72,8 @@ class DocsConsistencyTest(unittest.TestCase):
             self.assertEqual(first.group(1), version, name)
 
     def test_dates_are_shanghai_time_unless_marked_utc(self):
-        # vLLM 0.34.0 was published 2026-11-16T23:22Z, i.e. 2026-11-17 07:22 in Shanghai.
+        # vLLM 0.34.0 was published 2026-11-16T23:22Z, i.e. 2026-11-17 07:22 in Shanghai; 0.35.0 at
+        # 2026-12-08T11:07Z (19:07 in Shanghai) stays on the same date.
         for where, match in occurrences(re.compile(r".*")):
             line = match.group(0)
             if "2026-11-16" in line:
