@@ -13,7 +13,7 @@ T4 = ROOT / "scripts/serve-vllm-t4.sh"
 H20 = ROOT / "scripts/serve-vllm-h20.sh"
 BASH = shutil.which("bash")
 CACHE = f"{ROOT}/.cache/huggingface"
-IMAGE = "vllm/vllm-openai:v0.35.0"
+IMAGE = "vllm/vllm-openai:v0.36.0"
 FALLBACK_IMAGE = "vllm/vllm-openai:v0.32.0-cu129"
 COMPAT_DIR = "/usr/local/cuda/compat"
 ENGINE_T4_9B = [
@@ -26,6 +26,17 @@ ENGINE_T4_9B = [
     "--max-model-len", "4096", "--max-num-seqs", "1", "--max-num-batched-tokens", "1024",
     "--enable-chunked-prefill", "--gpu-memory-utilization", "0.85", "--enable-prompt-tokens-details",
     "--no-enable-prefix-caching", "--enforce-eager",
+]
+ENGINE_H20_QWEN4_FP8 = [
+    "Qwen/Qwen4-35B-A3B-FP8",
+    "--revision", "96ea0a8503cae69ab63ba4710bce595e50d2998e",
+    "--served-model-name", "qwen4-35b-a3b-fp8",
+    "--host", "0.0.0.0", "--port", "8000", "--tensor-parallel-size", "1",
+    "--dtype", "bfloat16", "--kv-cache-dtype", "auto", "--language-model-only",
+    "--trust-remote-code", "--reasoning-parser", "qwen4",
+    "--max-model-len", "32768", "--max-num-seqs", "64", "--max-num-batched-tokens", "8192",
+    "--enable-chunked-prefill", "--enable-prompt-tokens-details",
+    "--enable-prefix-caching",
 ]
 ENGINE_H20_27B_FP8 = [
     "Qwen/Qwen3.8-27B-FP8",
@@ -103,11 +114,14 @@ class ServeScriptTests(unittest.TestCase):
             {"name": "t4 wrapper", "script": T4, "env": {}, "want": docker_command("qwen35-t4", ENGINE_T4_9B)},
             {"name": "shared script defaults to t4", "script": SHARED, "env": {},
              "want": docker_command("qwen35-t4", ENGINE_T4_9B)},
-            {"name": "h20 wrapper", "script": H20, "env": {}, "want": docker_command("qwen38-h20", ENGINE_H20_27B_FP8)},
+            {"name": "h20 wrapper", "script": H20, "env": {},
+             "want": docker_command("qwen4-h20", ENGINE_H20_QWEN4_FP8)},
             {"name": "shared script MACHINE=h20", "script": SHARED, "env": {"MACHINE": "h20"},
-             "want": docker_command("qwen38-h20", ENGINE_H20_27B_FP8)},
+             "want": docker_command("qwen4-h20", ENGINE_H20_QWEN4_FP8)},
             {"name": "explicit docker runtime", "script": H20, "env": {"RUNTIME": "docker"},
-             "want": docker_command("qwen38-h20", ENGINE_H20_27B_FP8)},
+             "want": docker_command("qwen4-h20", ENGINE_H20_QWEN4_FP8)},
+            {"name": "h20 qwen3.8 comparison profile", "script": H20, "env": {"PROFILE": "27b-fp8"},
+             "want": docker_command("qwen4-h20", ENGINE_H20_27B_FP8)},
         ]
         for case in cases:
             with self.subTest(case["name"]):
@@ -129,6 +143,10 @@ class ServeScriptTests(unittest.TestCase):
         cases = [
             {"script": T4, "profile": "4b-fp16", "model": "Qwen/Qwen3.5-4B",
              "revision": "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a", "served": "qwen3.5-4b", "dtype": "half"},
+            {"script": H20, "profile": "qwen4-35b-fp8", "model": "Qwen/Qwen4-35B-A3B-FP8",
+             "revision": "96ea0a8503cae69ab63ba4710bce595e50d2998e", "served": "qwen4-35b-a3b-fp8", "dtype": "bfloat16"},
+            {"script": H20, "profile": "27b-fp8", "model": "Qwen/Qwen3.8-27B-FP8",
+             "revision": "017b9c7af6b5689d5dd426a76e0bc077eb5ca20a", "served": "qwen3.8-27b-fp8", "dtype": "bfloat16"},
             {"script": H20, "profile": "27b-bf16", "model": "Qwen/Qwen3.8-27B",
              "revision": "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0", "served": "qwen3.8-27b", "dtype": "bfloat16"},
             {"script": H20, "profile": "9b-w4a16", "model": "RedHatAI/Qwen3.5-9B-quantized.w4a16",
@@ -199,12 +217,12 @@ class ServeScriptTests(unittest.TestCase):
                 self.assertEqual(without_listen(engine_args(native)), without_listen(engine_args(docker)))
 
     def test_extra_arguments_are_appended_last(self):
-        extra = ["--speculative-config", '{"method":"mtp","num_speculative_tokens":3}']
+        extra = ["--speculative-config", '{"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true}']
         for runtime in ("docker", "native"):
             with self.subTest(runtime):
                 args = engine_args(dry_run(H20, *extra, RUNTIME=runtime))
                 self.assertEqual(args[-2:], extra)
-                self.assertEqual(without_listen(args[:-2]), without_listen(ENGINE_H20_27B_FP8))
+                self.assertEqual(without_listen(args[:-2]), without_listen(ENGINE_H20_QWEN4_FP8))
 
     def test_listen_address_port_gpu_and_cache_mapping(self):
         cases = [
@@ -266,12 +284,14 @@ class ServeScriptTests(unittest.TestCase):
             {"name": "535 without compat", "driver": "535.247.01", "env": {}, "hint": True},
             {"name": "535 with compat", "driver": "535.247.01", "env": {"CUDA_COMPAT": "1"}, "hint": False},
             {"name": "535 with mirrored cu129 image", "driver": "535.247.01",
-             "env": {"VLLM_VERSION": "0.32.0", "VLLM_IMAGE": "registry.example/vllm-openai:v0.32.0-cu129"},
+             "env": {"PROFILE": "27b-fp8", "VLLM_VERSION": "0.32.0",
+                     "VLLM_IMAGE": "registry.example/vllm-openai:v0.32.0-cu129"},
              "hint": False},
-            {"name": "535 docker 0.32.0 fallback", "driver": "535.247.01", "env": {"VLLM_VERSION": "0.32.0"},
+            {"name": "535 docker 0.32.0 fallback", "driver": "535.247.01",
+             "env": {"PROFILE": "27b-fp8", "VLLM_VERSION": "0.32.0"},
              "hint": False},
             {"name": "535 native 0.32.0 fallback", "driver": "535.247.01",
-             "env": {"VLLM_VERSION": "0.32.0", "RUNTIME": "native"}, "hint": False},
+             "env": {"PROFILE": "27b-fp8", "VLLM_VERSION": "0.32.0", "RUNTIME": "native"}, "hint": False},
             {"name": "535 native", "driver": "535.247.01", "env": {"RUNTIME": "native"}, "hint": True},
             {"name": "580 driver", "driver": "580.95.05", "env": {}, "hint": False},
             {"name": "595 driver", "driver": "595.58.03", "env": {}, "hint": False},
@@ -304,14 +324,17 @@ class ServeScriptTests(unittest.TestCase):
         cases = [
             (T4, {"RUNTIME": "podman"}), (T4, {"PREFIX_CACHE": "2"}), (T4, {"EAGER": "yes"}),
             (T4, {"ASYNC_SCHED": "on"}), (T4, {"PROFILE": "9b-bf16"}), (T4, {"CUDA_COMPAT": "yes"}),
-            (T4, {"PROFILE": "27b-fp8"}), (H20, {"PROFILE": "4b-fp16"}), (H20, {"PREFIX_CACHE": "on"}),
+            (T4, {"PROFILE": "27b-fp8"}), (T4, {"PROFILE": "qwen4-35b-fp8"}),
+            (H20, {"PROFILE": "4b-fp16"}), (H20, {"PREFIX_CACHE": "on"}),
             (SHARED, {"MACHINE": "a100"}), (T4, {"VLLM_VERSION": "0.33.0"}), (H20, {"VLLM_VERSION": "0.18.1"}),
-            (T4, {"VLLM_VERSION": "0.34.0"}), (H20, {"VLLM_IMAGE": "vllm/vllm-openai:v0.34.0"}),
+            (T4, {"VLLM_VERSION": "0.34.0"}), (T4, {"VLLM_VERSION": "0.35.0"}),
+            (H20, {"VLLM_IMAGE": "vllm/vllm-openai:v0.35.0"}),
+            (H20, {"VLLM_VERSION": "0.32.0"}),
             (T4, {"MEM_UTIL": "85"}), (T4, {"MEM_UTIL": "0"}), (T4, {"MEM_UTIL": "0.0"}),
             (H20, {"MEM_UTIL": "1.5"}), (H20, {"MEM_UTIL": "0.9x"}), (H20, {"MEM_UTIL": "-0.5"}),
-            (H20, {"VLLM_VERSION": "0.32.0", "MEM_UTIL": "auto"}),
+            (H20, {"PROFILE": "27b-fp8", "VLLM_VERSION": "0.32.0", "MEM_UTIL": "auto"}),
             (H20, {"VLLM_IMAGE": FALLBACK_IMAGE}), (T4, {"VLLM_IMAGE": "vllm/vllm-openai:v0.33.0"}),
-            (H20, {"VLLM_VERSION": "0.32.0", "VLLM_IMAGE": IMAGE}),
+            (H20, {"PROFILE": "27b-fp8", "VLLM_VERSION": "0.32.0", "VLLM_IMAGE": IMAGE}),
             (H20, {"VLLM_IMAGE": "registry.example/vllm/vllm-openai:v0.32.0-cu129"}),
         ]
         for script, env in cases:
@@ -324,19 +347,19 @@ class ServeScriptTests(unittest.TestCase):
                 result = run(script, DRY_RUN="1", RUNTIME="native", PYTHON="/missing/python")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(f"Machine: {machine}\n", result.stdout)
-                self.assertIn("Runtime: native\nPython: /missing/python (needs vllm==0.35.0)", result.stdout)
+                self.assertIn("Runtime: native\nPython: /missing/python (needs vllm==0.36.0)", result.stdout)
 
     def test_native_execs_checked_interpreter(self):
         cases = [
-            {"name": "pinned", "script": T4, "found": "0.35.0", "code": 0, "engine": ENGINE_T4_9B},
-            {"name": "previous 0.34 pin", "script": H20, "found": "0.34.0", "code": 1},
+            {"name": "pinned", "script": T4, "found": "0.36.0", "code": 0, "engine": ENGINE_T4_9B},
+            {"name": "previous 0.35 pin", "script": H20, "found": "0.35.0", "code": 1},
             {"name": "fallback cu129 build", "script": H20, "found": "0.32.0+cu129", "code": 0,
-             "env": {"VLLM_VERSION": "0.32.0"}, "engine": ENGINE_H20_27B_FP8_FALLBACK},
+             "env": {"PROFILE": "27b-fp8", "VLLM_VERSION": "0.32.0"}, "engine": ENGINE_H20_27B_FP8_FALLBACK},
             {"name": "previous pin without the fallback switch", "script": H20, "found": "0.32.0+cu129",
              "code": 1},
             {"name": "old pin", "script": T4, "found": "0.18.1", "code": 1},
             {"name": "not installed", "script": H20, "found": "", "code": 1},
-            {"name": "fallback not installed", "script": T4, "found": "0.35.0", "code": 1,
+            {"name": "fallback not installed", "script": T4, "found": "0.36.0", "code": 1,
              "env": {"VLLM_VERSION": "0.32.0"}},
         ]
         for case in cases:
@@ -351,7 +374,7 @@ class ServeScriptTests(unittest.TestCase):
                     self.assertIn("vllm-0.32.0+cu129-cp38-abi3-manylinux_2_28_x86_64.whl' --torch-backend=cu129",
                                   result.stderr)
                 if case["code"] and "env" not in case:
-                    self.assertIn("uv pip install 'vllm==0.35.0' --torch-backend=cu132", result.stderr)
+                    self.assertIn("uv pip install 'vllm==0.36.0' --torch-backend=cu132", result.stderr)
                     self.assertIn(f"{IMAGE} as the pod image", result.stderr)
                 if case["code"]:
                     self.assertIn(f"found: {case['found'] or 'none'}", result.stderr)
@@ -370,14 +393,14 @@ class ServeScriptTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             python = fake_executable(directory, "python", FAKE_PYTHON)
             missing = Path(directory) / "missing-compat"
-            result = run(H20, RUNTIME="native", PYTHON=str(python), FAKE_VLLM="0.35.0", CUDA_COMPAT="1",
+            result = run(H20, RUNTIME="native", PYTHON=str(python), FAKE_VLLM="0.36.0", CUDA_COMPAT="1",
                          CUDA_COMPAT_DIR=str(missing), HF_CACHE_DIR=str(Path(directory) / "hf"))
             self.assertEqual(result.returncode, 1)
             self.assertIn(f"forward-compatibility libraries in {missing}", result.stderr)
 
             compat = Path(directory) / "compat"
             compat.mkdir()
-            result = run(H20, RUNTIME="native", PYTHON=str(python), FAKE_VLLM="0.35.0", CUDA_COMPAT="1",
+            result = run(H20, RUNTIME="native", PYTHON=str(python), FAKE_VLLM="0.36.0", CUDA_COMPAT="1",
                          CUDA_COMPAT_DIR=str(compat), LD_LIBRARY_PATH="/opt/lib",
                          HF_CACHE_DIR=str(Path(directory) / "hf"))
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -386,19 +409,24 @@ class ServeScriptTests(unittest.TestCase):
             self.assertIn("VLLM_ENABLE_CUDA_COMPATIBILITY=1", lines)
 
     def test_fallback_version_keeps_engine_args_and_uses_cu129_image(self):
-        for script, engine in ((T4, ENGINE_T4_9B), (H20, ENGINE_H20_27B_FP8_FALLBACK)):
+        cases = [
+            (T4, {}, ENGINE_T4_9B),
+            (H20, {"PROFILE": "27b-fp8"}, ENGINE_H20_27B_FP8_FALLBACK),
+        ]
+        for script, extra_env, engine in cases:
             with self.subTest(script.name):
-                fallback = dry_run(script, VLLM_VERSION="0.32.0")
+                fallback = dry_run(script, VLLM_VERSION="0.32.0", **extra_env)
                 self.assertIn(FALLBACK_IMAGE, fallback)
                 self.assertNotIn(IMAGE, fallback)
                 self.assertEqual(engine_args(fallback, FALLBACK_IMAGE), engine)
-                result = run(script, DRY_RUN="1", RUNTIME="native", PYTHON="/missing/python", VLLM_VERSION="0.32.0")
+                result = run(script, DRY_RUN="1", RUNTIME="native", PYTHON="/missing/python",
+                             VLLM_VERSION="0.32.0", **extra_env)
                 self.assertIn("(needs vllm==0.32.0)", result.stdout)
                 for image in ("vllm/vllm-openai:v0.32.0", "registry.example/vllm/vllm-openai:v0.32.0-cu129",
                               f"{FALLBACK_IMAGE}@sha256:{'0' * 64}"):
-                    self.assertIn(image, dry_run(script, VLLM_VERSION="0.32.0", VLLM_IMAGE=image))
+                    self.assertIn(image, dry_run(script, VLLM_VERSION="0.32.0", VLLM_IMAGE=image, **extra_env))
                 self.assertEqual(
-                    engine_args(dry_run(script, VLLM_VERSION="0.32.0", MEM_UTIL="0.8"), FALLBACK_IMAGE)
+                    engine_args(dry_run(script, VLLM_VERSION="0.32.0", MEM_UTIL="0.8", **extra_env), FALLBACK_IMAGE)
                     [engine.index("--gpu-memory-utilization") + 1], "0.8")
 
     def test_mem_util_accepts_fractions(self):
