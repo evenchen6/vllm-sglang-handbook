@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Qwen hybrid (GDN) models on vLLM 0.35.0, one launcher for both study tracks.
+# Qwen hybrid (GDN) models on vLLM 0.36.0, one launcher for both study tracks.
 # MACHINE=t4: constrained path (SM75, Qwen3.5-9B W4A16, short context, conservative start).
-# MACHINE=h20: current mainline (SM90, Qwen3.8-27B FP8/BF16, engine defaults for caching, graphs, KV sizing).
+# MACHINE=h20: current mainline (SM90, Qwen4-35B-A3B FP8 by default; Qwen3.8-27B FP8/BF16 as comparison).
 # serve-vllm-t4.sh / serve-vllm-h20.sh pin MACHINE. RUNTIME=docker (default) runs the pinned image;
-# RUNTIME=native hands the same engine arguments to a local vllm==0.35.0 (GPU pods without Docker).
+# RUNTIME=native hands the same engine arguments to a local vllm==0.36.0 (GPU pods without Docker).
 # VLLM_VERSION=0.32.0 is only the fallback for drivers where CUDA 13 forward compatibility fails:
-# 0.33+ ships no CUDA 12 build (0.35.0 is CUDA 13.2 only), 0.32.0 still has -cu129. Its block sizes
-# and defaults differ.
+# 0.33+ ships no CUDA 12 build (0.36.0 is CUDA 13.2 only), 0.32.0 still has -cu129. Its block sizes
+# and defaults differ, and Qwen4 requires 0.36.0 (use PROFILE=27b-fp8 on 0.32.0).
 # Script arguments are appended to the engine arguments. Source-checked starting points, not benchmarks.
 set -euo pipefail
 
@@ -18,7 +18,7 @@ case "$machine" in
     default_mem=0.85 default_prefix=0 default_eager=1
     ;;
   h20)
-    profiles='27b-fp8 27b-bf16 9b-w4a16' dtype=bfloat16 container=qwen38-h20
+    profiles='qwen4-35b-fp8 27b-fp8 27b-bf16 9b-w4a16' dtype=bfloat16 container=qwen4-h20
     default_backend=auto default_len=32768 default_seqs=64     default_batched=8192
     default_mem=auto default_prefix=1 default_eager=0
     ;;
@@ -30,26 +30,38 @@ case " $profiles " in
   *" $profile "*) ;;
   *) printf 'Unknown PROFILE for MACHINE=%s: %s (use one of: %s)\n' "$machine" "$profile" "$profiles" >&2; exit 2 ;;
 esac
+profile_args=()
 case "$profile" in
+  qwen4-35b-fp8)
+    model='Qwen/Qwen4-35B-A3B-FP8'
+    revision='96ea0a8503cae69ab63ba4710bce595e50d2998e'
+    served_name='qwen4-35b-a3b-fp8'
+    reasoning_parser='qwen4'
+    profile_args=(--trust-remote-code)
+    ;;
   9b-w4a16)
     model='RedHatAI/Qwen3.5-9B-quantized.w4a16'
     revision='a398088c4228b0ae0c8c78df88fd1e4bf445f068'
     served_name='qwen3.5-9b'
+    reasoning_parser='qwen3'
     ;;
   4b-fp16)
     model='Qwen/Qwen3.5-4B'
     revision='851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a'
     served_name='qwen3.5-4b'
+    reasoning_parser='qwen3'
     ;;
   27b-fp8)
     model='Qwen/Qwen3.8-27B-FP8'
     revision='017b9c7af6b5689d5dd426a76e0bc077eb5ca20a'
     served_name='qwen3.8-27b-fp8'
+    reasoning_parser='qwen3'
     ;;
   27b-bf16)
     model='Qwen/Qwen3.8-27B'
     revision='1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0'
     served_name='qwen3.8-27b'
+    reasoning_parser='qwen3'
     ;;
 esac
 
@@ -64,12 +76,16 @@ case "$runtime" in
   *) printf 'RUNTIME must be docker or native\n' >&2; exit 2 ;;
 esac
 
-vllm_version="${VLLM_VERSION:-0.35.0}"
+vllm_version="${VLLM_VERSION:-0.36.0}"
 case "$vllm_version" in
-  0.35.0) default_image="vllm/vllm-openai:v$vllm_version" ;;
+  0.36.0) default_image="vllm/vllm-openai:v$vllm_version" ;;
   0.32.0) default_image="vllm/vllm-openai:v$vllm_version-cu129" ;;
-  *) printf 'VLLM_VERSION must be 0.35.0 (default) or 0.32.0 (CUDA 12.9 fallback)\n' >&2; exit 2 ;;
+  *) printf 'VLLM_VERSION must be 0.36.0 (default) or 0.32.0 (CUDA 12.9 fallback)\n' >&2; exit 2 ;;
 esac
+if [[ "$profile" = qwen4-35b-fp8 && "$vllm_version" = 0.32.0 ]]; then
+  printf 'PROFILE=qwen4-35b-fp8 needs vLLM 0.36.0 (Qwen4MoeForConditionalGeneration is not registered in 0.32.0); use PROFILE=27b-fp8 with VLLM_VERSION=0.32.0\n' >&2
+  exit 2
+fi
 # 0.32 has no extensible KV cache; unset it would take its own 0.92 default, not the handbook's 0.90.
 [[ "$vllm_version" = 0.32.0 && "$default_mem" = auto ]] && default_mem=0.90
 image="${VLLM_IMAGE:-$default_image}"
@@ -85,7 +101,7 @@ revision="${MODEL_REVISION:-$revision}"
 cache_dir="${HF_CACHE_DIR:-$default_cache}"
 [[ "$cache_dir" = /* ]] || cache_dir="$PWD/$cache_dir"
 
-# CUDA 13 builds need an R580+ driver (0.35.0 is built with CUDA 13.2, native from R595). Forward compatibility (datacenter GPUs on R535/R570) needs
+# CUDA 13 builds need an R580+ driver (0.36.0 is built with CUDA 13.2, native from R595). Forward compatibility (datacenter GPUs on R535/R570) needs
 # the compat libcuda on the loader path when each process starts. VLLM_ENABLE_CUDA_COMPATIBILITY only
 # edits os.environ in-process; the loader read LD_LIBRARY_PATH at exec, so that edit reaches exec'd
 # children but not the current process or forked engine core/workers (fork is the default).
@@ -110,7 +126,8 @@ engine_args=(
   "$model" --revision "$revision" --served-model-name "$served_name"
   --host "$listen_host" --port "$listen_port" --tensor-parallel-size 1
   --dtype "$dtype" --kv-cache-dtype "${KV_DTYPE:-auto}" --language-model-only
-  --reasoning-parser qwen3
+  ${profile_args[@]+"${profile_args[@]}"}
+  --reasoning-parser "$reasoning_parser"
 )
 attention_backend="${ATTENTION_BACKEND:-$default_backend}"
 [[ "$attention_backend" = auto ]] || engine_args+=(--attention-backend "$attention_backend")
@@ -124,7 +141,7 @@ engine_args+=(
 # (0.92 of the device if the extensible KV cache gets disabled); an explicit value still caps the instance.
 mem_util="${MEM_UTIL:-$default_mem}"
 if [[ "$mem_util" = auto ]]; then
-  [[ "$vllm_version" = 0.35.0 ]] || { printf 'MEM_UTIL=auto needs VLLM_VERSION=0.35.0\n' >&2; exit 2; }
+  [[ "$vllm_version" = 0.36.0 ]] || { printf 'MEM_UTIL=auto needs VLLM_VERSION=0.36.0\n' >&2; exit 2; }
 elif [[ "$mem_util" =~ ^(0?\.[0-9]*[1-9][0-9]*|1(\.0*)?)$ ]]; then
   engine_args+=(--gpu-memory-utilization "$mem_util")
 else

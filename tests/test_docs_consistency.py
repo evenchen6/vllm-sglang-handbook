@@ -12,6 +12,17 @@ IMAGE_TAG = re.compile(r"vllm/vllm-openai:v(\d+\.\d+\.\d+)([-\w.]*)")
 PIP_PIN = re.compile(r"vllm==(\d+\.\d+\.\d+)")
 CUDA12_BUILD = re.compile(r"v?(\d+)\.(\d+)\.\d+(?:-cu12\d|\+cu12\d)")
 TORCH_BACKEND = re.compile(r"--torch-backend=(\w+)")
+SGLANG_VERSION = "1.0.1"
+SGLANG_IMAGE_TAG = re.compile(r"lmsysorg/sglang:v(\d+\.\d+\.\d+)([-\w.]*)")
+REMOVED_SGLANG_FLAGS = (
+    "--disable-cuda-graph",
+    "--monokernel-backend",
+    "--enable-flashinfer-allreduce-fusion",
+    "--disable-fast-image-processor",
+    "--disable-outlines-disk-cache",
+    "--show-time-cost",
+    "--triton-attention-reduce-in-fp32",
+)
 # The only CUDA build PyPI ships for the pinned release.
 DEFAULT_TORCH_BACKEND = "cu132"
 
@@ -72,14 +83,25 @@ class DocsConsistencyTest(unittest.TestCase):
             self.assertEqual(first.group(1), version, name)
 
     def test_dates_are_shanghai_time_unless_marked_utc(self):
-        # vLLM 0.34.0 was published 2026-11-16T23:22Z, i.e. 2026-11-17 07:22 in Shanghai; 0.35.0 at
-        # 2026-12-08T11:07Z (19:07 in Shanghai) stays on the same date.
+        # vLLM 0.34.0 was published 2026-11-16T23:22Z, i.e. 2026-11-17 07:22 in Shanghai; 0.36.0 at
+        # 2026-12-25T10:21Z (18:21 in Shanghai) stays on the same date.
         for where, match in occurrences(re.compile(r".*")):
             line = match.group(0)
             if "2026-11-16" in line:
                 self.assertIn("UTC 2026-11-16 23:22", line, where)
             if "UTC" in line:
                 self.assertIn("上海时间", line, where)
+
+    def test_sglang_image_tags_and_removed_flags(self):
+        seen = set()
+        for where, match in occurrences(SGLANG_IMAGE_TAG):
+            tag = (match.group(1), match.group(2).rstrip("."))
+            seen.add(tag)
+            self.assertEqual(tag, (SGLANG_VERSION, ""), f"{where}: {match.group(0)}")
+        self.assertIn((SGLANG_VERSION, ""), seen)
+        for flag in REMOVED_SGLANG_FLAGS:
+            for where, _ in occurrences(re.compile(re.escape(flag))):
+                self.fail(f"{where}: removed SGLang 1.0 flag {flag} should not appear")
 
     def test_hybrid_block_sizes_follow_the_pinned_version(self):
         lab = (ROOT / "docs/t4-qwen35-lab.md").read_text(encoding="utf-8")
